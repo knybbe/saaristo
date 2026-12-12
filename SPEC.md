@@ -913,3 +913,84 @@ That's 13 × 10 = **130 shots**. Add a **maps strip** at 412×915 light and dark
 4. Version shows `v0.2.0` on the loader badge, title badge, `Cargo.toml`, README and STATUS.
 5. README + STATUS updated. Rules overlay documents sizes, defence, capacity, trading in Conquer and how you lose.
 6. Commit on `main` (author Kim Nyberg). The push that deploys Pages is up to Kim.
+
+---
+
+# v0.2.1 addendum: Porvoo and Pettu maps, Helsinki rename
+
+Sources for names and geography: notes/maps-sources.md. Same rules as section 4: use the tables verbatim; MapDef::validate (4.3) must pass for both new maps and the changed Helsinki map. Both new maps below were checked offline against the 4.3 rules (connected, planar lanes, degree 2-6, spacing, clearance, start rules, no adjacent starts, goods).
+
+## A. Catalogue changes
+
+| Key | Display | Islands | Domination |
+|---|---|---|---|
+| helsinki | Helsinki (was Helsinki-Porvoo) | 14 | 10 |
+| porvoo | Porvoo | 16 | 12 |
+| pettu | Pettu | 16 | 12 |
+
+- Add MapId::Porvoo and MapId::Pettu. Keep key "helsinki" (internal variant name may stay), but every user-visible label becomes "Helsinki" (setup chips, a11y labels, preview captions, README, STATUS). Saved settings/saves that store "helsinki" keep working.
+- Helsinki: keep positions, sizes, goods, lanes and starts exactly as in v0.2.0; only rename these islands: #8 Granö -> Kulosaari, #9 Söderskär -> Katajaluoto, #10 Pirttisaari -> Vartiosaari, #11 Pellinki -> Lauttasaari, #12 Emäsalo -> Melkki, #13 Rönnskär -> Kuivasaari.
+- Setup screen: 7 map choices (Turku, Åland, Helsinki, Kvarken, Porvoo, Pettu, Random). Lay them out as a grid that fits 360 px and 412 px portrait without clipping or text below 14 px (e.g. 4 + 3 chips), >= 44 px touch targets; each has a preview thumbnail (5.6). Selection persisted in localStorage as before. a11y buttons map_porvoo, map_pettu.
+- Map index for shape_seed: Porvoo = 5, Pettu = 6 (keep existing indices for old maps so their shapes don't change).
+
+## B. porvoo (Porvoo archipelago, 16 islands)
+
+| # | Name | u | v | Size | Good |
+|---|---|---|---|---|---|
+| 0 | Emäsalo | 0.10 | 0.20 | Large | Timber |
+| 1 | Kråkö | 0.30 | 0.08 | Large | Tar |
+| 2 | Sarvisalo | 0.78 | 0.10 | Large | Timber |
+| 3 | Onas | 0.08 | 0.52 | Medium | Fish |
+| 4 | Vessöö | 0.40 | 0.26 | Medium | Tar |
+| 5 | Tirmo | 0.64 | 0.30 | Small | Fish |
+| 6 | Vähä-Pellinki | 0.86 | 0.40 | Large | Tar |
+| 7 | Suur-Pellinki | 0.50 | 0.52 | Large | Timber |
+| 8 | Tunnholmen | 0.22 | 0.72 | Small | Fish |
+| 9 | Söderskär | 0.40 | 0.88 | Skerry | Tar |
+| 10 | Lökön | 0.72 | 0.58 | Medium | Timber |
+| 11 | Granön | 0.90 | 0.26 | Medium | Fish |
+| 12 | Björnholmen | 0.64 | 0.66 | Skerry | Fish |
+| 13 | Bockholmen | 0.86 | 0.80 | Skerry | Tar |
+| 14 | Baggholmen | 0.62 | 0.86 | Skerry | Timber |
+| 15 | Kivisaari | 0.30 | 0.46 | Small | Tar |
+
+Lanes: (0,1), (0,3), (0,4), (0,15), (1,4), (2,5), (2,11), (3,8), (4,7), (4,15), (5,6), (5,7), (5,11), (6,10), (6,11), (6,13), (7,10), (7,12), (7,15), (8,9), (9,12), (9,14), (10,12), (10,13), (12,13), (12,14), (13,14)
+Starts (main, outpost), seats 0-3: (3,8), (4,15), (10,12), (11,5)
+
+## C. pettu (Pettu, Salo, 16 islands)
+
+| # | Name | u | v | Size | Good |
+|---|---|---|---|---|---|
+| 0 | Pettu | 0.62 | 0.50 | Large | Timber |
+| 1 | Ulkoluoto | 0.50 | 0.22 | Medium | Tar |
+| 2 | Siksalo | 0.36 | 0.46 | Medium | Fish |
+| 3 | Ramsö | 0.10 | 0.30 | Medium | Timber |
+| 4 | Grytholmen | 0.22 | 0.36 | Small | Tar |
+| 5 | Träskö | 0.12 | 0.10 | Small | Fish |
+| 6 | Niksaari | 0.30 | 0.06 | Small | Timber |
+| 7 | Björnholma | 0.54 | 0.08 | Small | Fish |
+| 8 | Vähämaa | 0.40 | 0.16 | Skerry | Tar |
+| 9 | Storön | 0.90 | 0.88 | Medium | Fish |
+| 10 | Lammholmen | 0.78 | 0.80 | Skerry | Tar |
+| 11 | Kråkholmen | 0.80 | 0.62 | Skerry | Timber |
+| 12 | Svartholmen | 0.46 | 0.64 | Small | Fish |
+| 13 | Tallholmen | 0.68 | 0.88 | Small | Tar |
+| 14 | Norrholmen | 0.46 | 0.80 | Skerry | Timber |
+| 15 | Storholmen | 0.40 | 0.28 | Skerry | Fish |
+
+Lanes: (0,11), (0,12), (1,7), (1,8), (1,15), (2,4), (2,12), (2,15), (3,4), (3,5), (4,15), (5,6), (6,8), (7,8), (8,15), (9,10), (9,13), (10,11), (10,13), (12,14), (13,14)
+Starts (main, outpost), seats 0-3: (1,8), (2,12), (3,5), (9,10)
+
+Short names if labels collide: follow the existing shortening scheme (e.g. Vähä-Pellinki -> Vähä-P., Suur-Pellinki -> Suur-P.).
+
+## D. Other fixes
+
+1. E-V2 wave check in tests/e2e/run.mjs (~line 1220): it failed on the box's software renderer (9.5% changed vs 8% max) but passed on a Mac. Make it renderer-independent: e.g. compare the animated difference against the reduced-motion difference, or sample over a time-based interval (elapsed ms, not frames), and only require that animation happens (> 0.1%) and is not a full repaint (< 35%). Keep the reduced-motion assertion.
+2. Phone portrait: there is an empty water strip between the bottom of the map and the dock. If easy, extend the map/chart rect down to the dock (keep labels inside) or scale the map to fill it; don't shrink text or touch targets.
+3. Version 0.2.1 everywhere (Cargo.toml, badges, README, notes/STATUS.md). Extend e2e: select Porvoo and Pettu (and Helsinki) through the a11y layer, check persistence after reload, and add maps-*-porvoo.png / maps-*-pettu.png shots for all viewports in light and dark.
+
+## E. Acceptance
+
+- cargo test green incl. validation of all fixed maps and AI matches on Porvoo/Pettu; clippy clean (native + wasm32); web build within the gzip budget.
+- e2e all suites pass locally, including readability (E-V2).
+- Screenshots: Porvoo and Pettu on 412x915 light and dark look like the other maps, labels readable, no overlap; setup screen shows all 7 maps on 360/412 portrait.
