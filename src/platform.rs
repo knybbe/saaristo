@@ -1,5 +1,5 @@
 //! Platform bridge: console logging, localStorage, URL query params,
-//! prefers-color-scheme, accessibility DOM sync, and debug-only hooks.
+//! prefers-color-scheme, prefers-reduced-motion, accessibility DOM sync, and debug hooks.
 
 #[cfg(target_arch = "wasm32")]
 mod imp {
@@ -32,7 +32,7 @@ mod imp {
 
     #[no_mangle]
     pub extern "C" fn saaristo_crate_version() -> u32 {
-        1
+        2
     }
 
     pub fn focused() -> Option<(i32, i32)> {
@@ -57,12 +57,14 @@ mod imp {
     extern "C" {
         fn saaristo_log(ptr: *const u8, len: u32);
         fn saaristo_store_set(kptr: *const u8, klen: u32, vptr: *const u8, vlen: u32);
+        fn saaristo_store_remove(kptr: *const u8, klen: u32);
         fn saaristo_store_get(kptr: *const u8, klen: u32, buf: *mut u8, buf_len: u32) -> i32;
         fn saaristo_query_int(kptr: *const u8, klen: u32) -> i32;
         fn saaristo_query_str(kptr: *const u8, klen: u32, buf: *mut u8, buf_len: u32) -> i32;
         fn saaristo_ready();
         fn saaristo_sync(ptr: *const u8, len: u32);
         fn saaristo_dark_mode() -> i32;
+        fn saaristo_reduced_motion() -> i32;
     }
 
     pub fn log(s: &str) {
@@ -70,12 +72,30 @@ mod imp {
     }
 
     pub fn store_set(key: &str, val: &str) {
-        unsafe { saaristo_store_set(key.as_ptr(), key.len() as u32, val.as_ptr(), val.len() as u32) }
+        unsafe {
+            saaristo_store_set(
+                key.as_ptr(),
+                key.len() as u32,
+                val.as_ptr(),
+                val.len() as u32,
+            )
+        }
+    }
+
+    pub fn store_remove(key: &str) {
+        unsafe { saaristo_store_remove(key.as_ptr(), key.len() as u32) }
     }
 
     pub fn store_get(key: &str) -> Option<String> {
-        let mut buf = vec![0u8; 256];
-        let n = unsafe { saaristo_store_get(key.as_ptr(), key.len() as u32, buf.as_mut_ptr(), buf.len() as u32) };
+        let mut buf = vec![0u8; 8192];
+        let n = unsafe {
+            saaristo_store_get(
+                key.as_ptr(),
+                key.len() as u32,
+                buf.as_mut_ptr(),
+                buf.len() as u32,
+            )
+        };
         if n < 0 {
             return None;
         }
@@ -89,8 +109,15 @@ mod imp {
     }
 
     pub fn query_str(key: &str) -> Option<String> {
-        let mut buf = vec![0u8; 128];
-        let n = unsafe { saaristo_query_str(key.as_ptr(), key.len() as u32, buf.as_mut_ptr(), buf.len() as u32) };
+        let mut buf = vec![0u8; 256];
+        let n = unsafe {
+            saaristo_query_str(
+                key.as_ptr(),
+                key.len() as u32,
+                buf.as_mut_ptr(),
+                buf.len() as u32,
+            )
+        };
         if n < 0 {
             return None;
         }
@@ -108,6 +135,10 @@ mod imp {
 
     pub fn dark_mode() -> bool {
         unsafe { saaristo_dark_mode() != 0 }
+    }
+
+    pub fn reduced_motion() -> bool {
+        unsafe { saaristo_reduced_motion() != 0 }
     }
 }
 
@@ -133,6 +164,10 @@ mod imp {
             let _ = std::fs::create_dir_all(dir);
         }
         let _ = std::fs::write(p, val);
+    }
+
+    pub fn store_remove(key: &str) {
+        let _ = std::fs::remove_file(store_path(key));
     }
 
     pub fn store_get(key: &str) -> Option<String> {
@@ -164,9 +199,12 @@ mod imp {
     pub fn dark_mode() -> bool {
         true
     }
+    pub fn reduced_motion() -> bool {
+        false
+    }
 }
 
 pub use imp::{
-    dark_mode, focused, log, query_int, query_str, ready, store_get, store_set, sync, take_actions,
-    take_debug_cmds,
+    dark_mode, focused, log, query_int, query_str, ready, reduced_motion, store_get, store_remove,
+    store_set, sync, take_actions, take_debug_cmds,
 };

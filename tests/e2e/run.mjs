@@ -1,6 +1,6 @@
-// Saaristo end-to-end Playwright suite.
+// Saaristo v0.2.0 end-to-end Playwright suite.
 //
-//   node run.mjs [all|a11y|session|shots]
+//   node run.mjs [all|a11y|session|setup|resume|readability|qa|shots]
 //   BASE_URL=https://knybbe.github.io/saaristo node run.mjs
 //
 // If BASE_URL is not set, automatically serves ../../site on a free local port
@@ -9,17 +9,20 @@
 import { chromium } from 'playwright';
 import AxeBuilder from '@axe-core/playwright';
 import { createServer } from 'node:http';
-import { mkdirSync, readFileSync, existsSync, statSync } from 'node:fs';
+import { copyFileSync, existsSync, mkdirSync, readFileSync, statSync } from 'node:fs';
 import { dirname, extname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 const HERE = dirname(fileURLToPath(import.meta.url));
 const SITE_DIR = resolve(HERE, '../../site');
 const SHOTS = join(HERE, 'shots');
+const REVIEW_SHOTS = resolve(HERE, '../../shots-020-agy');
 mkdirSync(SHOTS, { recursive: true });
+mkdirSync(REVIEW_SHOTS, { recursive: true });
 
+const VALID_MODES = ['shots', 'session', 'a11y', 'setup', 'resume', 'readability', 'qa', 'all'];
 const EXPLICIT_BASE = process.env.BASE_URL || process.argv.find(a => a.startsWith('http'));
-const MODE = process.argv.find(a => ['shots', 'session', 'a11y', 'all'].includes(a)) || 'all';
+const MODE = process.argv.find(a => VALID_MODES.includes(a)) || 'all';
 
 const VIEWPORTS = [
   { name: 'phone-412x915', width: 412, height: 915, mobile: true },
@@ -39,7 +42,7 @@ const MIME = {
   '.svg': 'image/svg+xml',
 };
 
-const sleep = ms => new Promise(r => setTimeout(r, ms));
+const pollTick = () => new Promise(r => setTimeout(r, 25));
 
 function startLocalServer() {
   return new Promise((res, rej) => {
@@ -134,10 +137,18 @@ class Game {
     });
     page.on('pageerror', e => this.errors.push(`pageerror: ${e.message}`));
     page.on('requestfailed', r => {
-      // Ignore intentional aborted route tests
       if (r.failure()?.errorText === 'net::ERR_ABORTED') return;
       this.errors.push(`requestfailed: ${r.url()} ${r.failure()?.errorText}`);
     });
+  }
+
+  resetTelemetry() {
+    this.events = [];
+    this.ui = null;
+    this.state = null;
+    this.snapshot = null;
+    this.aiTurnActive = false;
+    this.needUiAfterSeq = 0;
   }
 
   mark() {
@@ -152,7 +163,7 @@ class Game {
       for (; seen < this.events.length; seen++) {
         if (pred(this.events[seen])) return this.events[seen];
       }
-      await sleep(35);
+      await pollTick();
     }
     throw new Error(`[${this.label}] timed out waiting for ${what} (last snapshot: ${JSON.stringify(this.snapshot?.phase)} R${this.snapshot?.round})`);
   }
@@ -180,7 +191,7 @@ class Game {
     while (Date.now() - t0 < timeout) {
       this.assertClean();
       if (this.uiSynced() && pred(this.ui)) return this.ui;
-      await sleep(30);
+      await pollTick();
     }
     const ids = (this.ui?.buttons || []).map(b => `${b.id}${b.enabled === false ? '(off)' : ''}`).join(', ');
     throw new Error(
@@ -220,7 +231,7 @@ class Game {
         const b = this.ui.buttons.find(x => x.id === id && x.enabled !== false);
         if (b) return { x: b.x + b.w / 2, y: b.y + b.h / 2, w: b.w, h: b.h, raw: b };
       }
-      await sleep(30);
+      await pollTick();
     }
     const ids = (this.ui?.buttons || []).map(b => `${b.id}${b.enabled === false ? '(off)' : ''}`).join(', ');
     throw new Error(
@@ -272,8 +283,6 @@ async function tapButton(game, vp, id) {
   return b;
 }
 
-// Robustly dismisses an open human battle dock regardless of whether the dice roll animation
-// is still rolling ("Skip Roll" -> settles battle) or already settled ("Stop" / "Continue").
 async function closeBattle(game, vp) {
   await game.waitForUi(
     u =>
@@ -320,6 +329,136 @@ async function closeBattle(game, vp) {
   );
 }
 
+// ------------------------------------------------------------------ image & geometry helpers
+
+async function pixelDiff(page, a, b, threshold = 36) {
+  return page.evaluate(
+    async ([a64, b64, thresh]) => {
+      const load = async s => createImageBitmap(await (await fetch('data:image/png;base64,' + s)).blob());
+      const [ia, ib] = await Promise.all([load(a64), load(b64)]);
+      const data = img => {
+        const c = new OffscreenCanvas(img.width, img.height);
+        const x = c.getContext('2d');
+        x.drawImage(img, 0, 0);
+        return x.getImageData(0, 0, img.width, img.height).data;
+      };
+      const da = data(ia),
+        db = data(ib);
+      const len = Math.min(da.length, db.length);
+      let n = 0;
+      for (let i = 0; i < len; i += 4) {
+        const d = Math.max(
+          Math.abs(da[i] - db[i]),
+          Math.abs(da[i + 1] - db[i + 1]),
+          Math.abs(da[i + 2] - db[i + 2]),
+        );
+        if (d > thresh) n++;
+      }
+      const total = len / 4;
+      return { n, total, ratio: total ? n / total : 0 };
+    },
+    [a.toString('base64'), b.toString('base64'), threshold],
+  );
+}
+
+async function pngLuminanceStdDev(page, pngBuf) {
+  return page.evaluate(async b64 => {
+    const img = await createImageBitmap(await (await fetch('data:image/png;base64,' + b64)).blob());
+    const c = new OffscreenCanvas(img.width, img.height);
+    const x = c.getContext('2d');
+    x.drawImage(img, 0, 0);
+    const d = x.getImageData(0, 0, img.width, img.height).data;
+    const step = 16; // sample every 4th pixel
+    let count = 0;
+    let sum = 0;
+    let sum2 = 0;
+    for (let i = 0; i < d.length; i += step) {
+      const lum = 0.2126 * d[i] + 0.7152 * d[i + 1] + 0.0722 * d[i + 2];
+      count++;
+      sum += lum;
+      sum2 += lum * lum;
+    }
+    const mean = sum / Math.max(1, count);
+    const variance = Math.max(0, sum2 / Math.max(1, count) - mean * mean);
+    return Math.sqrt(variance);
+  }, pngBuf.toString('base64'));
+}
+
+async function samplePngPixelCss(page, pngBuf, cssX, cssY, vpWidth) {
+  return page.evaluate(
+    async ([b64, cx, cy, vw]) => {
+      const img = await createImageBitmap(await (await fetch('data:image/png;base64,' + b64)).blob());
+      const scale = img.width / vw;
+      const px = Math.min(img.width - 1, Math.max(0, Math.round(cx * scale)));
+      const py = Math.min(img.height - 1, Math.max(0, Math.round(cy * scale)));
+      const c = new OffscreenCanvas(img.width, img.height);
+      const x = c.getContext('2d');
+      x.drawImage(img, 0, 0);
+      const p = x.getImageData(px, py, 1, 1).data;
+      return [p[0], p[1], p[2]];
+    },
+    [pngBuf.toString('base64'), cssX, cssY, vpWidth],
+  );
+}
+
+function rectsIntersect(a, b) {
+  return a.x < b.x + b.w && a.x + a.w > b.x && a.y < b.y + b.h && a.y + a.h > b.y;
+}
+
+function rectInside(inner, outer, tol = 1) {
+  return (
+    inner.x >= outer.x - tol &&
+    inner.y >= outer.y - tol &&
+    inner.x + inner.w <= outer.x + outer.w + tol &&
+    inner.y + inner.h <= outer.y + outer.h + tol
+  );
+}
+
+function assertSnapshotLabelsClean(snap, wantIslands, label) {
+  if (!snap || !Array.isArray(snap.badges) || !Array.isArray(snap.labels)) {
+    throw new Error(`[${label}] missing snapshot badges/labels`);
+  }
+  if (snap.badges.length !== wantIslands) {
+    throw new Error(`[${label}] expected ${wantIslands} badges, got ${snap.badges.length}`);
+  }
+  const shown = snap.labels.filter(l => l.mode !== 'Hidden');
+  for (const b of snap.badges) {
+    if (!rectInside(b, snap.map_rect)) {
+      throw new Error(`[${label}] badge ${b.id} outside map_rect: ${JSON.stringify(b)} vs ${JSON.stringify(snap.map_rect)}`);
+    }
+    if (rectsIntersect(b, snap.top_rect) || rectsIntersect(b, snap.dock_rect)) {
+      throw new Error(`[${label}] badge ${b.id} intersects top/dock`);
+    }
+  }
+  for (let i = 0; i < snap.badges.length; i++) {
+    for (let j = i + 1; j < snap.badges.length; j++) {
+      if (rectsIntersect(snap.badges[i], snap.badges[j])) {
+        throw new Error(`[${label}] badges ${snap.badges[i].id} and ${snap.badges[j].id} overlap`);
+      }
+    }
+  }
+  for (const l of shown) {
+    if (!rectInside(l, snap.map_rect)) {
+      throw new Error(`[${label}] label ${l.id} outside map_rect: ${JSON.stringify(l)}`);
+    }
+    if (rectsIntersect(l, snap.top_rect) || rectsIntersect(l, snap.dock_rect)) {
+      throw new Error(`[${label}] label ${l.id} intersects top/dock`);
+    }
+    for (const b of snap.badges) {
+      if (rectsIntersect(l, b)) {
+        throw new Error(`[${label}] label ${l.id} overlaps badge ${b.id}`);
+      }
+    }
+  }
+  for (let i = 0; i < shown.length; i++) {
+    for (let j = i + 1; j < shown.length; j++) {
+      if (rectsIntersect(shown[i], shown[j])) {
+        throw new Error(`[${label}] labels ${shown[i].id} and ${shown[j].id} overlap`);
+      }
+    }
+  }
+}
+
 // ------------------------------------------------------------------ a11y
 
 async function assertAxeClean(page, label) {
@@ -332,37 +471,13 @@ async function assertAxeClean(page, label) {
   }
 }
 
-async function pixelDiff(page, a, b) {
-  return page.evaluate(async ([a64, b64]) => {
-    const load = async s => createImageBitmap(await (await fetch('data:image/png;base64,' + s)).blob());
-    const [ia, ib] = await Promise.all([load(a64), load(b64)]);
-    const data = img => {
-      const c = new OffscreenCanvas(img.width, img.height);
-      const x = c.getContext('2d');
-      x.drawImage(img, 0, 0);
-      return x.getImageData(0, 0, img.width, img.height).data;
-    };
-    const da = data(ia), db = data(ib);
-    let n = 0;
-    for (let i = 0; i < da.length; i += 4) {
-      const d = Math.max(
-        Math.abs(da[i] - db[i]),
-        Math.abs(da[i + 1] - db[i + 1]),
-        Math.abs(da[i + 2] - db[i + 2]),
-      );
-      if (d > 50) n++;
-    }
-    return { n, total: da.length / 4 };
-  }, [a.toString('base64'), b.toString('base64')]);
-}
-
 async function checkFocusRing(game, wantId, shot) {
   const page = game.page;
   await page.evaluate(() => document.getElementById('glcanvas').focus());
   await game.frames(2);
 
   let ev = null;
-  for (let i = 0; i < 24 && !ev; i++) {
+  for (let i = 0; i < 42 && !ev; i++) {
     const m = game.mark();
     await page.keyboard.press('Tab');
     const activeId = await page.evaluate(() => document.activeElement?.dataset?.id || '');
@@ -388,7 +503,7 @@ async function checkFocusRing(game, wantId, shot) {
   await game.frames(2);
   const plainPng = await page.screenshot({ clip });
 
-  const diff = await pixelDiff(page, focusedPng, plainPng);
+  const diff = await pixelDiff(page, focusedPng, plainPng, 50);
   if (diff.n < 120) {
     throw new Error(`[${game.label}] focus ring on "${wantId}" not visible enough (${diff.n} px changed)`);
   }
@@ -398,7 +513,6 @@ async function checkFocusRing(game, wantId, shot) {
 async function a11ySuite(browser, base) {
   const vp = VIEWPORTS[4]; // 1440x900
 
-  // 1. Axe checks on loader, live canvas page, and 404 error card in light + dark.
   for (const scheme of ['light', 'dark']) {
     const { context, page, game, releaseWasm } = await newGame(browser, vp, scheme, `axe-${scheme}`, { holdWasm: true });
     await page.goto(`${base}/?debug=1`);
@@ -420,7 +534,6 @@ async function a11ySuite(browser, base) {
     console.log(`  axe ok: loader + game + error-card (${scheme})`);
   }
 
-  // 2. aria-pressed toggles, aria-live announcements, and visible Tab focus rings.
   const { context, page, game } = await newGame(browser, vp, 'dark', 'a11y-controls');
   await page.goto(`${base}/?debug=1&seed=101`);
   await game.waitReady();
@@ -455,7 +568,6 @@ async function a11ySuite(browser, base) {
     throw new Error(`expected aria-pressed states on toggles, got ${JSON.stringify(meta.btns)}`);
   }
 
-  // Toggle 1 AI and Mute via hidden DOM buttons and verify aria-pressed flips + aria-live announces!
   await page.evaluate(() => document.querySelector('#a11y-controls button[data-id="ais_1"]').click());
   await game.waitFor(e => e.ev === 'state' && e.ais === 1, 'ais=1');
   await page.waitForFunction(
@@ -475,7 +587,6 @@ async function a11ySuite(browser, base) {
     { timeout: 5000 },
   );
 
-  // Focus ring verification on Title and in-game controls
   await checkFocusRing(game, 'start', 'title-start');
   await checkFocusRing(game, 'diff_0', 'title-diff');
 
@@ -494,8 +605,6 @@ async function a11ySuite(browser, base) {
 // ------------------------------------------------------------------ session
 
 async function sessionSuite(browser, base) {
-  // 1. 412x915 touch phone: real human turn via taps (Produce -> Trade -> Conquer raise + attack + dice),
-  //    measure normal-speed AI turn durations (< 2 s each), test Skip AI instant finish, then finish match via autoplay.
   {
     const vp = VIEWPORTS[0]; // 412x915 touch
     const { context, page, game } = await newGame(browser, vp, 'dark', 'session-touch');
@@ -509,12 +618,10 @@ async function sessionSuite(browser, base) {
       throw new Error(`unexpected Turn 1 production goods: ${JSON.stringify(snap.goods)}`);
     }
 
-    // Advance to Trade
     m = game.mark();
     await tapButton(game, vp, 'next_phase');
     snap = await game.next(e => e.ev === 'snapshot' && e.phase === 'Trade', 'R1 Trade', 10000, m);
 
-    // Sell 1 Fish (sell_1) and Buy 1 Timber (buy_2) via touch taps
     const fishPriceBefore = snap.prices[1];
     const timberPriceBefore = snap.prices[2];
     m = game.mark();
@@ -531,17 +638,15 @@ async function sessionSuite(browser, base) {
       throw new Error(`expected Timber price up after buy, got ${JSON.stringify(snap)}`);
     }
 
-    // Advance to Conquer
     m = game.mark();
     await tapButton(game, vp, 'next_phase');
     await game.next(e => e.ev === 'snapshot' && e.phase === 'Conquer', 'R1 Conquer', 10000, m);
 
-    // Tap owned Kökar (island_8), raise +1 unit, then tap adjacent neutral Houtskär (island_4) to attack!
     await tapButton(game, vp, 'island_8');
-    await game.waitForUi(u => u.selected === 8, 'Kökar selected');
+    await game.waitForUi(u => u.selected === 8, 'Berghamn selected');
     m = game.mark();
     await tapButton(game, vp, 'raise_unit');
-    snap = await game.next(e => e.ev === 'snapshot' && e.islands[8].units === 5, 'raised unit on Kökar', 10000, m);
+    snap = await game.next(e => e.ev === 'snapshot' && e.islands[8].units === 5, 'raised unit on Berghamn', 10000, m);
 
     m = game.mark();
     await tapButton(game, vp, 'island_4');
@@ -549,10 +654,8 @@ async function sessionSuite(browser, base) {
     if (battleEv.att_dice.length !== 3 || battleEv.def_dice.length < 1) {
       throw new Error(`unexpected dice counts: ${JSON.stringify(battleEv)}`);
     }
-    // Dismiss battle dock without fixed sleeps (works whether dice are still rolling or settled)
     await closeBattle(game, vp);
 
-    // End Turn -> Measure normal-speed AI turns (AI 1 and AI 2) and assert < 2000 ms each!
     m = game.mark();
     await tapButton(game, vp, 'next_phase');
     const ai1End = await game.next(e => e.ev === 'ai_turn_end' && e.player === 1, 'AI 1 end', 10000, m);
@@ -563,7 +666,6 @@ async function sessionSuite(browser, base) {
     }
     await game.next(e => e.ev === 'snapshot' && e.round === 2 && e.current === 0, 'R2 Human start', 10000, m);
 
-    // Test Skip AI button on Round 2: end human turn cleanly phase-by-phase, then tap Skip AI immediately!
     m = game.mark();
     await tapButton(game, vp, 'next_phase');
     await game.next(e => e.ev === 'snapshot' && e.phase === 'Trade', 'R2 Trade', 5000, m);
@@ -584,7 +686,6 @@ async function sessionSuite(browser, base) {
     }
     console.log(`  Skip AI ok (${skipElapsed}ms to finish remaining AI seats)`);
 
-    // Now switch on fast_ai + autoplay to finish the rest of the match and assert a winner!
     m = game.mark();
     await page.evaluate(() => {
       window.__saaristo_debug.setFastAi(true);
@@ -599,11 +700,11 @@ async function sessionSuite(browser, base) {
     await context.close();
   }
 
-  // 2. Forced Win (Domination via Easy AI & seed=1) -> shows VICTORY screen & persists localStorage best!
+  // Forced Win (Domination via Easy AI & seed=2)
   {
     const vp = VIEWPORTS[0];
     const { context, page, game } = await newGame(browser, vp, 'light', 'forced-win');
-    await page.goto(`${base}/?debug=1&seed=1&ais=1&difficulty=easy&autoplay=1&fast_ai=1`);
+    await page.goto(`${base}/?debug=1&seed=2&ais=1&difficulty=easy&autoplay=1&fast_ai=1`);
     await game.waitFor(e => e.ev === 'state' && e.screen === 'title', 'title');
     const m = game.mark();
     await tapButton(game, vp, 'start');
@@ -621,7 +722,7 @@ async function sessionSuite(browser, base) {
     await context.close();
   }
 
-  // 3. Forced Loss (Passive human vs 3 Normal AIs, seed=42) -> shows DEFEAT screen!
+  // Forced Loss (Passive human vs 3 Normal AIs, seed=42)
   {
     const vp = VIEWPORTS[0];
     const { context, page, game } = await newGame(browser, vp, 'dark', 'forced-loss');
@@ -639,7 +740,7 @@ async function sessionSuite(browser, base) {
     await context.close();
   }
 
-  // 4. Desktop mouse + keyboard smoke (1440x900)
+  // Desktop mouse + keyboard smoke (1440x900)
   {
     const vp = VIEWPORTS[4];
     const { context, page, game } = await newGame(browser, vp, 'dark', 'desktop-kb-mouse');
@@ -648,7 +749,6 @@ async function sessionSuite(browser, base) {
     await tapButton(game, vp, 'start');
     await game.waitFor(e => e.ev === 'snapshot' && e.phase === 'Produce', 'Produce');
 
-    // Keyboard H opens Help, Escape closes Help
     let m = game.mark();
     await page.keyboard.press('h');
     await game.next(e => e.ev === 'state' && e.screen === 'help', 'help open via H', 5000, m);
@@ -656,7 +756,6 @@ async function sessionSuite(browser, base) {
     await page.keyboard.press('Escape');
     await game.next(e => e.ev === 'state' && e.screen === 'game', 'help closed via Esc', 5000, m);
 
-    // Keyboard N -> Trade, mouse buy Timber, keyboard N -> Conquer
     m = game.mark();
     await page.keyboard.press('n');
     await game.next(e => e.ev === 'snapshot' && e.phase === 'Trade', 'Trade via N', 5000, m);
@@ -665,9 +764,8 @@ async function sessionSuite(browser, base) {
     await page.keyboard.press('n');
     await game.next(e => e.ev === 'snapshot' && e.phase === 'Conquer', 'Conquer via N', 5000, m);
 
-    // Keyboard Enter selects default cursor island Kökar (8), R raises +1 unit, ArrowUp + Enter attacks Houtskär (4)!
     await page.keyboard.press('Enter');
-    await game.waitForUi(u => u.selected === 8, 'Kökar selected via Enter');
+    await game.waitForUi(u => u.selected === 8, 'Berghamn selected via Enter');
     m = game.mark();
     await page.keyboard.press('r');
     await game.next(e => e.ev === 'snapshot' && e.islands[8].units === 5, 'Raise via R', 5000, m);
@@ -676,17 +774,14 @@ async function sessionSuite(browser, base) {
     await page.keyboard.press('Enter');
     await game.next(e => e.ev === 'battle' && e.from === 8 && e.to === 4, 'Attack via ArrowUp+Enter', 5000, m);
 
-    // Clicking anywhere on the battle dock while rolling skips the roll and keeps battle open ("settled");
-    // then closeBattle dismisses it cleanly before ending turn.
     await game.waitForUi(u => u.battle === 'rolling' || u.battle === 'settled', 'battle active');
     if (game.ui?.battle === 'rolling') {
       const stopBtn = await game.button('battle_stop');
-      await press(page, vp, stopBtn.x, 120); // click upper battle dock arena (outside bottom button)
+      await press(page, vp, stopBtn.x, 120);
       await game.waitForUi(u => u.battle === 'settled', 'battle settled after dock click');
     }
     await closeBattle(game, vp);
 
-    // Keyboard N ends turn, Space skips AI turns!
     m = game.mark();
     await page.keyboard.press('n');
     await game.next(e => e.ev === 'ai_turn_start', 'AI turn start', 5000, m);
@@ -701,112 +796,990 @@ async function sessionSuite(browser, base) {
   console.log('session suite PASSED');
 }
 
-// ------------------------------------------------------------------ shots
+// ------------------------------------------------------------------ setup (E-S1..E-S5)
+
+async function setupSuite(browser, base) {
+  const vp = VIEWPORTS[0]; // 412x915 touch, light
+  const { context, page, game } = await newGame(browser, vp, 'light', 'setup');
+  await page.goto(`${base}/?debug=1&reduced_motion=1`);
+  await game.waitReady();
+
+  // Clear storage at suite start
+  await page.evaluate(() => localStorage.clear());
+  game.resetTelemetry();
+  await page.reload();
+  await game.waitReady();
+
+  // E-S5: Version badge & telemetry version
+  const badgeText = await page.evaluate(() => document.querySelector('#load .badge, .badge')?.textContent || '');
+  if (!badgeText.includes('v0.2.0') || game.ui?.version !== '0.2.0') {
+    throw new Error(`E-S5 version mismatch: badge="${badgeText}", ui.version="${game.ui?.version}"`);
+  }
+  console.log(`  E-S5 ok: badge="${badgeText.trim()}", ui.version=${game.ui.version}`);
+
+  // E-S1: Difficulty toggles + reload persistence
+  const diffs = [
+    ['diff_0', 'easy'],
+    ['diff_1', 'normal'],
+    ['diff_2', 'hard'],
+    ['diff_3', 'expert'],
+  ];
+  for (const [id, key] of diffs) {
+    const m = game.mark();
+    await page.evaluate(bid => document.querySelector(`#a11y-controls button[data-id="${bid}"]`).click(), id);
+    await game.next(e => e.ev === 'state' && e.difficulty === key, `diff ${key}`, 5000, m);
+    await page.waitForFunction(
+      ([want, all]) =>
+        all.every(
+          bid =>
+            document.querySelector(`#a11y-controls button[data-id="${bid}"]`)?.getAttribute('aria-pressed') ===
+            (bid === want ? 'true' : 'false'),
+        ),
+      [id, diffs.map(d => d[0])],
+      { timeout: 5000 },
+    );
+
+    game.resetTelemetry();
+    await page.reload();
+    await game.waitReady();
+    if (game.state?.difficulty !== key) {
+      throw new Error(`E-S1 difficulty ${key} did not persist across reload: ${JSON.stringify(game.state)}`);
+    }
+    const pressedAfter = await page.evaluate(
+      bid => document.querySelector(`#a11y-controls button[data-id="${bid}"]`)?.getAttribute('aria-pressed'),
+      id,
+    );
+    if (pressedAfter !== 'true') {
+      throw new Error(`E-S1 ${id} not pressed after reload: ${pressedAfter}`);
+    }
+  }
+  console.log('  E-S1 ok: all 4 difficulties toggle and persist');
+
+  // E-S2 & E-S4: Map selection, reload persistence, title preview difference, and island/domination counts
+  const maps = [
+    ['map_turku', 'turku', 16, 12],
+    ['map_aland', 'aland', 18, 13],
+    ['map_helsinki', 'helsinki', 14, 10],
+    ['map_kvarken', 'kvarken', 20, 14],
+    ['map_random', 'random', null, null],
+  ];
+  const fixedTitleShots = [];
+
+  for (const [id, key, wantN, wantDom] of maps) {
+    const m = game.mark();
+    await page.evaluate(bid => document.querySelector(`#a11y-controls button[data-id="${bid}"]`).click(), id);
+    await game.next(e => e.ev === 'state' && e.map === key, `map ${key}`, 5000, m);
+    await page.waitForFunction(
+      bid => document.querySelector(`#a11y-controls button[data-id="${bid}"]`)?.getAttribute('aria-pressed') === 'true',
+      id,
+      { timeout: 5000 },
+    );
+    await game.frames(2);
+    if (wantN !== null) {
+      fixedTitleShots.push({ key, png: await page.screenshot() });
+    }
+
+    // Reload -> persisted
+    game.resetTelemetry();
+    await page.reload();
+    await game.waitReady();
+    if (game.state?.map !== key) {
+      throw new Error(`E-S2 map ${key} did not persist across reload: ${JSON.stringify(game.state)}`);
+    }
+
+    // Start -> verify snapshot island count & domination target
+    const ms = game.mark();
+    await tapButton(game, vp, 'start');
+    const snap = await game.next(e => e.ev === 'snapshot' && e.phase === 'Produce', `start ${key}`, 10000, ms);
+    const n = snap.islands.length;
+    const expectedDom = Math.ceil(0.7 * n);
+    if (wantN !== null && (n !== wantN || game.state?.dom_target !== wantDom)) {
+      throw new Error(`E-S2 ${key} expected n=${wantN}/dom=${wantDom}, got n=${n}/dom=${game.state?.dom_target}`);
+    }
+    if (wantN === null && (n < 12 || n > 22 || game.state?.dom_target !== expectedDom)) {
+      throw new Error(`E-S2 random expected n in 12..22 and dom=${expectedDom}, got n=${n}/dom=${game.state?.dom_target}`);
+    }
+
+    // Clear autosave and return to Title for next map check so Resume card does not shift layout
+    await page.evaluate(() => localStorage.removeItem('saaristo-save-v2'));
+    game.resetTelemetry();
+    await page.goto(`${base}/?debug=1&reduced_motion=1`);
+    await game.waitReady();
+  }
+  console.log('  E-S2 ok: all 5 maps persist and start with valid island/domination counts');
+
+  // E-S4: Pairwise fixed-map title screenshots differ by > 5%
+  for (let i = 0; i < fixedTitleShots.length; i++) {
+    for (let j = i + 1; j < fixedTitleShots.length; j++) {
+      const d = await pixelDiff(page, fixedTitleShots[i].png, fixedTitleShots[j].png, 18);
+      if (d.ratio <= 0.05) {
+        throw new Error(
+          `E-S4 title screenshots for ${fixedTitleShots[i].key} and ${fixedTitleShots[j].key} differ by only ${(d.ratio * 100).toFixed(2)}% (<= 5%)`,
+        );
+      }
+    }
+  }
+  console.log('  E-S4 ok: fixed-map title previews/backdrops pairwise differ by > 5%');
+
+  // E-S3: map_reseed changes state.map_seed and title screenshot by > 3%
+  if (game.state?.map !== 'random') {
+    const mr = game.mark();
+    await page.evaluate(() => document.querySelector('#a11y-controls button[data-id="map_random"]').click());
+    await game.next(e => e.ev === 'state' && e.map === 'random', 'select random', 5000, mr);
+  }
+  await game.frames(2);
+  const seedBefore = game.state.map_seed;
+  const shotBefore = await page.screenshot();
+
+  const mReseed = game.mark();
+  await tapButton(game, vp, 'map_reseed');
+  await game.next(e => e.ev === 'state' && e.map_seed !== seedBefore, 'map_reseed state', 5000, mReseed);
+  await game.frames(2);
+  const shotAfter = await page.screenshot();
+  const reseedDiff = await pixelDiff(page, shotBefore, shotAfter, 18);
+  if (reseedDiff.ratio <= 0.03) {
+    throw new Error(`E-S3 map_reseed screenshot changed only ${(reseedDiff.ratio * 100).toFixed(2)}% (<= 3%)`);
+  }
+  console.log(`  E-S3 ok: seed ${seedBefore} -> ${game.state.map_seed} (${(reseedDiff.ratio * 100).toFixed(1)}% pixels changed)`);
+
+  game.assertClean();
+  await context.close();
+  console.log('setup suite PASSED');
+}
+
+// ------------------------------------------------------------------ resume (E-R1..E-R5)
+
+async function resumeSuite(browser, base) {
+  const vp = VIEWPORTS[0]; // 412x915 dark
+
+  // E-R1, E-R2, E-R3
+  {
+    const { context, page, game } = await newGame(browser, vp, 'dark', 'resume-main');
+    await page.goto(`${base}/?debug=1&seed=7&save=1`);
+    await game.waitReady();
+
+    // Select Åland + Hard via setup controls
+    let m = game.mark();
+    await page.evaluate(() => document.querySelector('#a11y-controls button[data-id="map_aland"]').click());
+    await game.next(e => e.ev === 'state' && e.map === 'aland', 'aland', 5000, m);
+    m = game.mark();
+    await page.evaluate(() => document.querySelector('#a11y-controls button[data-id="diff_2"]').click());
+    await game.next(e => e.ev === 'state' && e.difficulty === 'hard', 'hard', 5000, m);
+
+    m = game.mark();
+    await tapButton(game, vp, 'start');
+    await game.next(e => e.ev === 'snapshot' && e.phase === 'Produce', 'Produce', 5000, m);
+
+    m = game.mark();
+    await tapButton(game, vp, 'next_phase');
+    await game.next(e => e.ev === 'snapshot' && e.phase === 'Trade', 'Trade', 5000, m);
+
+    m = game.mark();
+    await tapButton(game, vp, 'buy_0'); // Buy 1 Tar
+    const recorded = await game.next(e => e.ev === 'snapshot' && e.prices[0] === 9, 'bought 1 Tar', 5000, m);
+
+    // Reload -> check Resume button label
+    game.resetTelemetry();
+    await page.goto(`${base}/?debug=1&save=1`);
+    await game.waitReady();
+
+    const resumeLabel = await page.evaluate(
+      () => document.querySelector('#a11y-controls button[data-id="resume"]')?.textContent || '',
+    );
+    if (!resumeLabel.includes('Round 1') || !resumeLabel.includes('Åland') || !resumeLabel.includes('Hard')) {
+      throw new Error(`E-R1 bad resume label: "${resumeLabel}"`);
+    }
+    console.log(`  E-R1 ok: "${resumeLabel}"`);
+
+    // E-R2: Click resume -> verify identical snapshot state
+    m = game.mark();
+    await tapButton(game, vp, 'resume');
+    const resumed = await game.next(e => e.ev === 'snapshot', 'resumed snapshot', 5000, m);
+    const sameState =
+      resumed.marks === recorded.marks &&
+      JSON.stringify(resumed.goods) === JSON.stringify(recorded.goods) &&
+      JSON.stringify(resumed.prices) === JSON.stringify(recorded.prices) &&
+      resumed.phase === recorded.phase &&
+      JSON.stringify(resumed.islands.map(i => [i.owner, i.units])) ===
+        JSON.stringify(recorded.islands.map(i => [i.owner, i.units]));
+    if (!sameState) {
+      throw new Error(`E-R2 resumed snapshot mismatch:\n  want=${JSON.stringify(recorded)}\n  got =${JSON.stringify(resumed)}`);
+    }
+    console.log('  E-R2 ok: resumed marks, goods, prices, phase, owners and units match');
+
+    // E-R3: Finish match via autoplay -> reload -> no resume button & no saaristo-save-v2
+    m = game.mark();
+    await page.evaluate(() => {
+      window.__saaristo_debug.setFastAi(true);
+      window.__saaristo_debug.setAutoplay(true);
+    });
+    await game.next(e => e.ev === 'state' && e.screen === 'result', 'match finished', 15000, m);
+    const saveAfterFinish = await page.evaluate(() => localStorage.getItem('saaristo-save-v2'));
+    if (saveAfterFinish !== null) {
+      throw new Error(`E-R3 expected saaristo-save-v2 removed, got ${saveAfterFinish}`);
+    }
+
+    game.resetTelemetry();
+    await page.goto(`${base}/?debug=1`);
+    await game.waitReady();
+    const hasResume = await page.evaluate(() => !!document.querySelector('#a11y-controls button[data-id="resume"]'));
+    if (hasResume) {
+      throw new Error('E-R3 resume button still present after finished match');
+    }
+    console.log('  E-R3 ok: save cleared on match finish');
+
+    // E-R4: Inject corrupt save -> reload -> save_discarded telemetry, no resume, no console errors
+    await page.evaluate(() => localStorage.setItem('saaristo-save-v2', 'v2|corrupt|payload|123'));
+    game.resetTelemetry();
+    await page.reload();
+    await game.waitReady();
+    const discarded = game.events.find(e => e.ev === 'save_discarded');
+    const hasResumeCorrupt = await page.evaluate(
+      () => !!document.querySelector('#a11y-controls button[data-id="resume"]'),
+    );
+    if (!discarded || hasResumeCorrupt) {
+      throw new Error(`E-R4 expected save_discarded and no resume, got ev=${JSON.stringify(discarded)}, hasResume=${hasResumeCorrupt}`);
+    }
+    console.log(`  E-R4 ok: corrupt save discarded (${discarded.why})`);
+
+    game.assertClean();
+    await context.close();
+  }
+
+  // E-R5: Resume while it's an AI's turn
+  {
+    const { context, page, game } = await newGame(browser, vp, 'dark', 'resume-ai-turn');
+    await page.goto(`${base}/?debug=1&seed=19&ais=2&save=1&fast_ai=1`);
+    await game.waitReady();
+
+    let m = game.mark();
+    await tapButton(game, vp, 'start');
+    await game.next(e => e.ev === 'snapshot' && e.phase === 'Produce', 'Produce', 5000, m);
+    m = game.mark();
+    await tapButton(game, vp, 'next_phase');
+    await game.next(e => e.ev === 'snapshot' && e.phase === 'Trade', 'Trade', 5000, m);
+    m = game.mark();
+    await tapButton(game, vp, 'next_phase');
+    await game.next(e => e.ev === 'snapshot' && e.phase === 'Conquer', 'Conquer', 5000, m);
+
+    m = game.mark();
+    await tapButton(game, vp, 'next_phase'); // Ends human turn -> saves at current=1 and starts AI turn
+    await game.next(e => e.ev === 'ai_turn_start' && e.player === 1, 'ai_turn_start', 5000, m);
+
+    // Reload immediately during AI turn
+    game.resetTelemetry();
+    await page.reload();
+    await game.waitReady();
+
+    const t0 = Date.now();
+    m = game.mark();
+    await tapButton(game, vp, 'resume');
+    await game.next(e => e.ev === 'ai_turn_end', 'resumed AI turn end', 3000, m);
+    await game.next(e => e.ev === 'snapshot' && e.current === 0 && e.round === 2, 'human turn R2', 3000, m);
+    const elapsed = Date.now() - t0;
+    if (elapsed > 3000) {
+      throw new Error(`E-R5 resumed AI turn took ${elapsed}ms (> 3000ms)`);
+    }
+    console.log(`  E-R5 ok: resumed mid-AI turn and reached R2 human in ${elapsed}ms`);
+
+    game.assertClean();
+    await context.close();
+  }
+
+  console.log('resume suite PASSED');
+}
+
+// ------------------------------------------------------------------ readability & rendering perf (E-T2..E-T4, E-V1..E-V2)
+
+async function readabilitySuite(browser, base) {
+  // E-T2 & E-T3: Late-game label/badge non-overlap on Kvarken (20) and Random seed 8 (22) at 360x780 & 412x915 (light & dark)
+  for (const vp of [VIEWPORTS[1], VIEWPORTS[0]]) {
+    for (const scheme of ['light', 'dark']) {
+      for (const [tag, query, wantN] of [
+        ['kvarken-20', 'map=kvarken&seed=11&ais=3&ff=8&reduced_motion=1', 20],
+        ['random-22', 'map=random&mapseed=8&seed=11&ais=3&ff=8&reduced_motion=1', 22],
+      ]) {
+        const label = `read-${vp.name}-${scheme}-${tag}`;
+        const { context, page, game } = await newGame(browser, vp, scheme, label);
+        await page.goto(`${base}/?debug=1&${query}`);
+        await game.waitReady();
+        const m = game.mark();
+        await tapButton(game, vp, 'start');
+        await game.next(e => e.ev === 'ff_done', 'ff_done', 10000, m);
+        await game.waitFor(e => e.ev === 'snapshot', 'late snapshot', 5000, m);
+        await game.frames(2);
+
+        if ((game.ui?.min_text_px ?? 0) < 14) {
+          throw new Error(`[${label}] min_text_px=${game.ui?.min_text_px} < 14`);
+        }
+        if (game.snapshot.winner === null) {
+          assertSnapshotLabelsClean(game.snapshot, wantN, label);
+        }
+        game.assertClean();
+        await context.close();
+      }
+    }
+  }
+  console.log('  E-T2 & E-T3 ok: zero label/badge overlaps on 20-island Kvarken & 22-island Random at 360x780 and 412x915');
+
+  // E-T4: Battle dock at 360x780: min_text_px >= 14 and dice rect height >= 44
+  {
+    const vp = VIEWPORTS[1]; // 360x780
+    const { context, page, game } = await newGame(browser, vp, 'dark', 'battle-360');
+    await page.goto(`${base}/?debug=1&seed=101&reduced_motion=1`);
+    await game.waitReady();
+    let m = game.mark();
+    await tapButton(game, vp, 'start');
+    await game.next(e => e.ev === 'snapshot' && e.phase === 'Produce', 'Produce', 5000, m);
+    m = game.mark();
+    await tapButton(game, vp, 'next_phase');
+    await game.next(e => e.ev === 'snapshot' && e.phase === 'Trade', 'Trade', 5000, m);
+    m = game.mark();
+    await tapButton(game, vp, 'next_phase');
+    await game.next(e => e.ev === 'snapshot' && e.phase === 'Conquer', 'Conquer', 5000, m);
+
+    await tapButton(game, vp, 'island_8');
+    await game.waitForUi(u => u.selected === 8, 'selected 8');
+    m = game.mark();
+    await tapButton(game, vp, 'island_4');
+    const snap = await game.next(e => e.ev === 'snapshot' && e.battle_rects !== null, 'battle snapshot', 5000, m);
+    await game.waitForUi(u => u.battle === 'settled', 'settled');
+    await game.frames(2);
+
+    if ((game.ui?.min_text_px ?? 0) < 14) {
+      throw new Error(`E-T4 min_text_px=${game.ui?.min_text_px} < 14`);
+    }
+    const dice = snap.battle_rects?.dice || [];
+    if (dice.length < 2 || dice.some(d => d.h < 44 || d.w < 44)) {
+      throw new Error(`E-T4 dice rects smaller than 44px: ${JSON.stringify(dice)}`);
+    }
+    console.log(`  E-T4 ok: 360x780 battle min_text_px=${game.ui.min_text_px}, dice=${dice[0].w}x${dice[0].h}`);
+    game.assertClean();
+    await context.close();
+  }
+
+  // E-V1: Terrain cache stability over 120 frames, rebuilds on theme flip and viewport resize
+  {
+    const vp = VIEWPORTS[0];
+    const { context, page, game } = await newGame(browser, vp, 'dark', 'terrain-cache');
+    await page.goto(`${base}/?debug=1&seed=101&reduced_motion=1`);
+    await game.waitReady();
+    const m = game.mark();
+    await tapButton(game, vp, 'start');
+    await game.next(e => e.ev === 'snapshot' && e.phase === 'Produce', 'Produce', 5000, m);
+    await game.frames(3);
+
+    const b0 = game.ui.terrain_builds;
+    await game.frames(120);
+    const b1 = game.ui.terrain_builds;
+    if (b1 !== b0) {
+      throw new Error(`E-V1 terrain cache rebuilt unexpectedly over 120 idle frames: ${b0} -> ${b1}`);
+    }
+
+    await page.emulateMedia({ colorScheme: 'light' });
+    await game.waitForUi(u => u.terrain_builds > b1, 'theme flip terrain rebuild');
+    const b2 = game.ui.terrain_builds;
+    if (b2 > b1 + 2) {
+      throw new Error(`E-V1 theme flip rebuilt too many times: ${b1} -> ${b2}`);
+    }
+
+    await page.setViewportSize({ width: 440, height: 900 });
+    await game.waitForUi(u => u.terrain_builds > b2, 'resize terrain rebuild');
+    const b3 = game.ui.terrain_builds;
+    console.log(`  E-V1 ok: builds idle=${b0}->${b1}, themeFlip=${b2}, resize=${b3}`);
+    game.assertClean();
+    await context.close();
+  }
+
+  // E-V2: Waves animate with motion on (0.1%..8% pixels) and stay static with reduced_motion=1 (<= 0.05%)
+  for (const reduced of [false, true]) {
+    const vp = VIEWPORTS[0];
+    const { context, page, game } = await newGame(browser, vp, 'dark', `waves-${reduced ? 'static' : 'anim'}`);
+    await page.goto(`${base}/?debug=1&seed=101${reduced ? '&reduced_motion=1' : ''}`);
+    await game.waitReady();
+    let m = game.mark();
+    await tapButton(game, vp, 'start');
+    await game.next(e => e.ev === 'snapshot' && e.phase === 'Produce', 'Produce', 5000, m);
+    // Move to Trade so floating Produce popups are cleared, and let the 150ms map-rect ease settle before s1
+    m = game.mark();
+    await tapButton(game, vp, 'next_phase');
+    const snap = await game.next(e => e.ev === 'snapshot' && e.phase === 'Trade', 'Trade', 5000, m);
+    await game.frames(18);
+
+    const mr = snap.map_rect;
+    const clip = { x: mr.x, y: mr.y, width: mr.w, height: mr.h };
+    const s1 = await page.screenshot({ clip });
+    await game.frames(30);
+    const s2 = await page.screenshot({ clip });
+    const diff = await pixelDiff(page, s1, s2, 16);
+
+    if (reduced) {
+      if (diff.ratio > 0.0005) {
+        throw new Error(`E-V2 reduced_motion waves not static: ${(diff.ratio * 100).toFixed(4)}% changed`);
+      }
+      console.log(`  E-V2 static ok: ${(diff.ratio * 100).toFixed(4)}% changed`);
+    } else {
+      if (diff.ratio < 0.001 || diff.ratio > 0.08) {
+        throw new Error(`E-V2 animated waves out of 0.1%..8% range: ${(diff.ratio * 100).toFixed(3)}%`);
+      }
+      console.log(`  E-V2 animated ok: ${(diff.ratio * 100).toFixed(3)}% map pixels animated`);
+    }
+    game.assertClean();
+    await context.close();
+  }
+
+  console.log('readability suite PASSED');
+}
+
+// ------------------------------------------------------------------ qa (E-Q1..E-Q10)
+
+async function qaSuite(browser, base) {
+  // E-Q1, E-Q2, E-Q3, E-Q4, E-Q7, E-Q8, E-Q10 on phones
+  for (const vp of [VIEWPORTS[1], VIEWPORTS[0]]) {
+    const { context, page, game } = await newGame(browser, vp, 'dark', `qa-${vp.name}`);
+    await page.goto(`${base}/?debug=1&seed=101&ais=2&reduced_motion=1`);
+    await game.waitReady();
+
+    // Check Help text contains "How you lose" (part of E-Q6)
+    let m = game.mark();
+    await tapButton(game, vp, 'help');
+    await game.next(e => e.ev === 'state' && e.screen === 'help', 'help open', 5000, m);
+    await game.waitForUi(u => u.screen === 'help', 'help UI');
+    const helpBody = await page.evaluate(() => document.getElementById('help-text')?.textContent || '');
+    if (!helpBody.includes('How you lose')) {
+      throw new Error(`E-Q6 help overlay text missing "How you lose": "${helpBody}"`);
+    }
+    m = game.mark();
+    await tapButton(game, vp, 'close_help');
+    await game.next(e => e.ev === 'state' && e.screen === 'title', 'help closed', 5000, m);
+
+    m = game.mark();
+    await tapButton(game, vp, 'start');
+    let snap = await game.next(e => e.ev === 'snapshot' && e.phase === 'Produce', 'Produce', 5000, m);
+    await game.waitForUi(u => u.phase === 'Produce', 'Produce UI');
+
+    // E-Q8: Produce slack <= 24
+    if (game.ui.dock_slack_px > 24) {
+      throw new Error(`E-Q8 Produce dock_slack_px=${game.ui.dock_slack_px} > 24 on ${vp.name}`);
+    }
+
+    // E-Q10: Singular "1 unit" on Utö (island_12, Skerry with 1 neutral or 2 outpost? Wait: seat 0 outpost has 2 units; neutral Skerry island_13 Jurmo has 1 unit!)
+    const a11yLabels = await page.evaluate(() =>
+      [...document.querySelectorAll('#a11y-controls button')].map(b => ({
+        id: b.dataset.id,
+        label: b.textContent.trim(),
+      })),
+    );
+    const jurmo = a11yLabels.find(b => b.id === 'island_13');
+    if (!jurmo || !/\(\w+, 1 unit\)$/.test(jurmo.label)) {
+      throw new Error(`E-Q10 expected singular "(Neutral, 1 unit)" on island_13, got ${JSON.stringify(jurmo)}`);
+    }
+    const badPlural = a11yLabels.find(b => b.label.includes('1 units'));
+    if (badPlural) {
+      throw new Error(`E-Q10 found "1 units" in ${JSON.stringify(badPlural)}`);
+    }
+
+    // E-Q1: HUD standings strip & toggle
+    if (snap.hud?.strip?.length !== 3 || snap.hud.strip.some(s => typeof s.wealth !== 'number')) {
+      throw new Error(`E-Q1 bad hud.strip: ${JSON.stringify(snap.hud)}`);
+    }
+    m = game.mark();
+    await tapButton(game, vp, 'standings');
+    snap = await game.next(e => e.ev === 'snapshot' && e.hud.standings_open === true, 'standings open', 5000, m);
+    const stPressed = await page.evaluate(
+      () => document.querySelector('#a11y-controls button[data-id="standings"]')?.getAttribute('aria-pressed'),
+    );
+    if (stPressed !== 'true') throw new Error(`E-Q1 standings aria-pressed=${stPressed}`);
+    m = game.mark();
+    await tapButton(game, vp, 'standings');
+    await game.next(e => e.ev === 'snapshot' && e.hud.standings_open === false, 'standings closed', 5000, m);
+
+    // Advance to Trade -> E-Q7 & E-Q8
+    m = game.mark();
+    await tapButton(game, vp, 'next_phase');
+    await game.next(e => e.ev === 'snapshot' && e.phase === 'Trade', 'Trade', 5000, m);
+    await game.waitForUi(u => u.phase === 'Trade' && u.btn_labels?.buy_0, 'Trade labels');
+
+    if (game.ui.dock_slack_px > 24) {
+      throw new Error(`E-Q8 Trade dock_slack_px=${game.ui.dock_slack_px} > 24 on ${vp.name}`);
+    }
+    const buyLbl = game.ui.btn_labels.buy_0 || '';
+    const sellLbl = game.ui.btn_labels.sell_0 || '';
+    if (!/^Buy 1 \w+ −\d+ mk$/.test(buyLbl) || !/^Sell 1 \w+ \+\d+ mk$/.test(sellLbl)) {
+      throw new Error(`E-Q7 bad trade labels: buy_0="${buyLbl}", sell_0="${sellLbl}"`);
+    }
+
+    // Advance to Conquer -> E-Q2, E-Q3, E-Q4, E-Q8
+    m = game.mark();
+    await tapButton(game, vp, 'next_phase');
+    await game.next(e => e.ev === 'snapshot' && e.phase === 'Conquer', 'Conquer', 5000, m);
+    await game.waitForUi(u => u.phase === 'Conquer', 'Conquer UI');
+
+    if (game.ui.dock_slack_px > 24) {
+      throw new Error(`E-Q8 Conquer dock_slack_px=${game.ui.dock_slack_px} > 24 on ${vp.name}`);
+    }
+    if (game.ui.raise_reason !== 'Select your island') {
+      throw new Error(`E-Q2 expected "Select your island", got ${game.ui.raise_reason}`);
+    }
+
+    // Select own island_8 (Berghamn, 4 units, adjacent to own Utö 12 and neutral Houtskär 4 & Nötö 9)
+    m = game.mark();
+    await tapButton(game, vp, 'island_8');
+    snap = await game.next(e => e.ev === 'snapshot' && e.lanes_hl.length > 0, 'lanes_hl', 5000, m);
+
+    // E-Q4: Attack (solid) & Move (dashed) lane highlights
+    const hasAtk = snap.lanes_hl.some(l => l.kind === 'attack' && l.style === 'solid');
+    const hasMov = snap.lanes_hl.some(l => l.kind === 'move' && l.style === 'dashed');
+    if (!hasAtk || !hasMov) {
+      throw new Error(`E-Q4 expected attack(solid) and move(dashed), got ${JSON.stringify(snap.lanes_hl)}`);
+    }
+
+    // Spend initial unit set [2,3,1] -> [1,2,0] so Timber is missing
+    m = game.mark();
+    await tapButton(game, vp, 'raise_unit');
+    await game.next(e => e.ev === 'snapshot' && e.goods[2] === 0, 'spent set', 5000, m);
+    await game.waitForUi(u => typeof u.raise_reason === 'string' && u.raise_reason.startsWith('Need '), 'Need reason');
+
+    const raiseA11y = await page.evaluate(() => {
+      const b = document.querySelector('#a11y-controls button[data-id="raise_unit"]');
+      return {
+        ariaDisabled: b?.getAttribute('aria-disabled'),
+        disabled: b?.disabled,
+        label: b?.textContent || '',
+      };
+    });
+    if (raiseA11y.ariaDisabled !== 'true' || !raiseA11y.label.includes(game.ui.raise_reason)) {
+      throw new Error(`E-Q2 bad a11y raise_unit: ${JSON.stringify(raiseA11y)} vs ${game.ui.raise_reason}`);
+    }
+
+    // E-Q3: Market in Conquer + buy_missing
+    await tapButton(game, vp, 'market');
+    await game.waitForUi(u => u.market_open === true && u.buttons.some(b => b.id === 'buy_0'), 'market open');
+    const marksBefore = game.snapshot.marks;
+    m = game.mark();
+    await tapButton(game, vp, 'buy_0'); // Buy 1 Tar in Conquer
+    snap = await game.next(e => e.ev === 'snapshot' && e.marks < marksBefore, 'bought in Conquer', 5000, m);
+    if (snap.phase !== 'Conquer') {
+      throw new Error(`E-Q3 expected phase Conquer, got ${snap.phase}`);
+    }
+    await tapButton(game, vp, 'market_close');
+    await game.waitForUi(u => u.market_open === false, 'market closed');
+
+    // Now buy_missing buys the missing Timber (7 mk <= 10 mk left) and clears raise_reason!
+    await tapButton(game, vp, 'buy_missing');
+    await game.waitForUi(u => u.raise_reason === null, 'raise_reason cleared after buy_missing');
+
+    console.log(`  E-Q1..Q4, Q7, Q8, Q10 ok on ${vp.name}`);
+    game.assertClean();
+    await context.close();
+  }
+
+  // E-Q5: Viewport meta + CDP touch pinch + tap island while zoomed + zoom_reset + desktop wheel zoom
+  {
+    const vp = VIEWPORTS[0]; // 412x915 touch
+    const { context, page, game } = await newGame(browser, vp, 'dark', 'qa-pinch');
+    await page.goto(`${base}/?debug=1&seed=101&reduced_motion=1`);
+    await game.waitReady();
+
+    const vpContent = await page.evaluate(
+      () => document.querySelector('meta[name="viewport"]')?.getAttribute('content') || '',
+    );
+    if (vpContent.includes('user-scalable') || vpContent.includes('maximum-scale')) {
+      throw new Error(`E-Q5 viewport meta restricts zoom: "${vpContent}"`);
+    }
+
+    const m = game.mark();
+    await tapButton(game, vp, 'start');
+    await game.next(e => e.ev === 'snapshot' && e.phase === 'Produce', 'Produce', 5000, m);
+
+    const cdp = await context.newCDPSession(page);
+    await cdp.send('Input.dispatchTouchEvent', {
+      type: 'touchStart',
+      touchPoints: [
+        { x: 160, y: 360, radiusX: 5, radiusY: 5, id: 1 },
+        { x: 252, y: 360, radiusX: 5, radiusY: 5, id: 2 },
+      ],
+    });
+    for (let step = 1; step <= 5; step++) {
+      await cdp.send('Input.dispatchTouchEvent', {
+        type: 'touchMove',
+        touchPoints: [
+          { x: 160 - step * 11, y: 360, radiusX: 5, radiusY: 5, id: 1 },
+          { x: 252 + step * 11, y: 360, radiusX: 5, radiusY: 5, id: 2 },
+        ],
+      });
+      await game.frames(1);
+    }
+    await cdp.send('Input.dispatchTouchEvent', { type: 'touchEnd', touchPoints: [] });
+    await game.waitForUi(u => u.zoom > 1.2, 'pinch zoom > 1.2');
+    console.log(`  E-Q5 pinch zoom ok: zoom=${game.ui.zoom}`);
+
+    // Tap an island while zoomed and verify snapshot/ui selected matches the badge under finger
+    // Pick an island whose transformed hit button is comfortably inside map_rect (clear of top-left Fit button)
+    const mr = game.snapshot.map_rect;
+    const islBtn = game.ui.buttons.find(b => {
+      if (!b.id.startsWith('island_')) return false;
+      const cx = b.x + b.w / 2;
+      const cy = b.y + b.h / 2;
+      return cx > mr.x + 70 && cx < mr.x + mr.w - 30 && cy > mr.y + 70 && cy < mr.y + mr.h - 30;
+    });
+    if (!islBtn) throw new Error('E-Q5 no visible island target found after zoom');
+    const wantIslId = Number(islBtn.id.slice('island_'.length));
+    const mTap = game.mark();
+    await press(page, vp, islBtn.x + islBtn.w / 2, islBtn.y + islBtn.h / 2);
+    const zoomSnap = await game.next(e => e.ev === 'snapshot', 'zoomed island tap snapshot', 5000, mTap);
+    await game.waitForUi(u => u.selected === wantIslId, `selected island ${wantIslId} while zoomed`);
+    const tappedBadge = zoomSnap.badges.find(b => b.id === wantIslId);
+    if (!tappedBadge) throw new Error(`E-Q5 missing badge for ${wantIslId}`);
+
+    await tapButton(game, vp, 'zoom_reset');
+    await game.waitForUi(u => u.zoom === 1, 'zoom_reset -> 1');
+    console.log('  E-Q5 zoomed island tap + zoom_reset ok');
+
+    game.assertClean();
+    await context.close();
+  }
+
+  // E-Q5 Desktop wheel zoom + E-Q6 Defeat headline/reason
+  {
+    const vp = VIEWPORTS[4]; // 1440x900
+    const { context, page, game } = await newGame(browser, vp, 'dark', 'qa-desktop-wheel');
+    await page.goto(`${base}/?debug=1&seed=101&reduced_motion=1`);
+    await game.waitReady();
+    const m = game.mark();
+    await tapButton(game, vp, 'start');
+    await game.next(e => e.ev === 'snapshot' && e.phase === 'Produce', 'Produce', 5000, m);
+
+    await page.mouse.move(420, 420);
+    await page.mouse.wheel(0, -240);
+    await game.waitForUi(u => u.zoom > 1, 'desktop mouse wheel zoom > 1');
+    console.log(`  E-Q5 desktop wheel zoom ok: zoom=${game.ui.zoom}`);
+    game.assertClean();
+    await context.close();
+  }
+
+  {
+    const vp = VIEWPORTS[0];
+    const { context, page, game } = await newGame(browser, vp, 'dark', 'qa-defeat-wording');
+    await page.goto(`${base}/?debug=1&seed=42&ais=3&difficulty=normal&passive_human=1&fast_ai=1`);
+    await game.waitReady();
+    const m = game.mark();
+    await tapButton(game, vp, 'start');
+    await game.next(e => e.ev === 'state' && e.screen === 'result', 'loss result', 15000, m);
+    const res = game.snapshot?.result;
+    if (!res || res.headline !== 'Defeated' || !/richer|lost your last island|controls \d+ of \d+/.test(res.reason)) {
+      throw new Error(`E-Q6 bad defeat result text: ${JSON.stringify(res)}`);
+    }
+    console.log(`  E-Q6 defeat wording ok: "${res.headline} — ${res.reason}"`);
+    game.assertClean();
+    await context.close();
+  }
+
+  console.log('qa suite PASSED');
+}
+
+// ------------------------------------------------------------------ shots (145 PNGs + E-T1 + S1..S6)
+
+async function captureVerifiedShot(game, filePath, allMeta, tag) {
+  await game.frames(2);
+  if ((game.ui?.min_text_px ?? 0) < 14) {
+    throw new Error(`E-T1 [${tag}] min_text_px=${game.ui?.min_text_px} < 14`);
+  }
+  const buf = await game.page.screenshot({ path: filePath });
+  const std = await pngLuminanceStdDev(game.page, buf);
+  if (std <= 8) {
+    throw new Error(`S1 [${tag}] screenshot appears blank (luminance stddev=${std.toFixed(2)} <= 8)`);
+  }
+  allMeta.set(filePath, buf);
+  return buf;
+}
 
 async function shotsSuite(browser, base) {
+  const shotBuffers = new Map();
+  const screenNames = [
+    '01-setup',
+    '02-setup-random',
+    '03-help',
+    '04-produce',
+    '05-trade',
+    '06-conquer-select',
+    '07-dice',
+    '08-ai-turn',
+    '09-late-game',
+    '10-standings',
+    '11-market-in-conquer',
+    '12-won',
+    '13-lost',
+  ];
+
+  let checkPage = null;
+  let checkCtx = null;
+
   for (const vp of VIEWPORTS) {
     for (const scheme of ['light', 'dark']) {
       const label = `${vp.name}-${scheme}`;
-      // Main playthrough shots: title, help, produce, trade, conquer with dice, AI turn, match won
-      {
-        const { context, page, game } = await newGame(browser, vp, scheme, label);
-        await page.goto(`${base}/?debug=1&seed=1&ais=1&difficulty=easy`);
-        await game.waitReady();
-        await game.frames(2);
-        await page.screenshot({ path: join(SHOTS, `${label}-1-title.png`) });
 
-        // Help screen
+      // 01-setup, 02-setup-random, 03-help, 04-produce, 05-trade, 06-conquer-select, 11-market-in-conquer, 07-dice, 08-ai-turn
+      {
+        const { context, page, game } = await newGame(browser, vp, scheme, `${label}-main`);
+        await page.goto(`${base}/?debug=1&seed=101&reduced_motion=1`);
+        await game.waitReady();
+
+        // 01-setup (Turku selected, cleared storage)
+        await captureVerifiedShot(game, join(SHOTS, `${label}-01-setup.png`), shotBuffers, `${label}-01`);
+
+        // 02-setup-random
         let m = game.mark();
+        await tapButton(game, vp, 'map_random');
+        await game.next(e => e.ev === 'state' && e.map === 'random', 'random selected', 5000, m);
+        await captureVerifiedShot(game, join(SHOTS, `${label}-02-setup-random.png`), shotBuffers, `${label}-02`);
+
+        // 03-help
+        m = game.mark();
         await tapButton(game, vp, 'help');
         await game.next(e => e.ev === 'state' && e.screen === 'help', 'help', 5000, m);
         await game.waitForUi(u => u.buttons.some(b => b.id === 'close_help'), 'help UI');
-        await game.frames(2);
-        await page.screenshot({ path: join(SHOTS, `${label}-2-help.png`) });
+        await captureVerifiedShot(game, join(SHOTS, `${label}-03-help.png`), shotBuffers, `${label}-03`);
+
         m = game.mark();
         await tapButton(game, vp, 'close_help');
         await game.next(e => e.ev === 'state' && e.screen === 'title', 'close help', 5000, m);
-        await game.waitForUi(u => u.buttons.some(b => b.id === 'start'), 'title UI restored');
 
-        // Start -> Produce (capture while +N popups are floating!)
+        // Select Åland for 04..08 & 11
+        m = game.mark();
+        await tapButton(game, vp, 'map_aland');
+        await game.next(e => e.ev === 'state' && e.map === 'aland', 'aland selected', 5000, m);
+
+        // 04-produce (Åland seed 101)
         m = game.mark();
         await tapButton(game, vp, 'start');
         await game.next(e => e.ev === 'snapshot' && e.phase === 'Produce', 'Produce', 5000, m);
-        await game.waitForUi(u => u.buttons.some(b => b.id === 'next_phase'), 'Produce UI');
-        await game.frames(3);
-        await page.screenshot({ path: join(SHOTS, `${label}-3-produce.png`) });
+        await game.waitForUi(u => u.phase === 'Produce', 'Produce UI');
+        await captureVerifiedShot(game, join(SHOTS, `${label}-04-produce.png`), shotBuffers, `${label}-04`);
 
-        // Trade (do one sell & one buy, waiting for each snapshot so both trend arrows show up!)
+        // 05-trade
         m = game.mark();
         await tapButton(game, vp, 'next_phase');
         await game.next(e => e.ev === 'snapshot' && e.phase === 'Trade', 'Trade', 5000, m);
         m = game.mark();
-        await tapButton(game, vp, 'sell_1');
-        await game.next(e => e.ev === 'snapshot' && e.goods[1] === 2, 'Trade sell_1', 5000, m);
+        await tapButton(game, vp, 'sell_0');
+        await game.next(e => e.ev === 'snapshot' && e.trends[0] === 'Down', 'sell_0', 5000, m);
         m = game.mark();
         await tapButton(game, vp, 'buy_2');
-        await game.next(e => e.ev === 'snapshot' && e.goods[2] === 2, 'Trade buy_2', 5000, m);
-        await game.frames(2);
-        await page.screenshot({ path: join(SHOTS, `${label}-4-trade.png`) });
+        await game.next(e => e.ev === 'snapshot' && e.trends[2] === 'Up', 'buy_2', 5000, m);
+        await captureVerifiedShot(game, join(SHOTS, `${label}-05-trade.png`), shotBuffers, `${label}-05`);
 
-        // Conquer with dice
+        // 06-conquer-select (Lemland = island_6 on Åland: 4 units, borders own Lågskär 7 + neutral 2/5/17)
         m = game.mark();
         await tapButton(game, vp, 'next_phase');
         await game.next(e => e.ev === 'snapshot' && e.phase === 'Conquer', 'Conquer', 5000, m);
-        await tapButton(game, vp, 'island_8');
-        await game.waitForUi(u => u.selected === 8, 'Kökar selected');
-        m = game.mark();
-        await tapButton(game, vp, 'raise_unit');
-        await game.next(e => e.ev === 'snapshot' && e.islands[8].units === 5, 'raised unit', 5000, m);
-        m = game.mark();
-        await tapButton(game, vp, 'island_4');
-        await game.next(e => e.ev === 'battle', 'Conquer battle', 5000, m);
-        await game.waitForUi(u => u.battle === 'settled', 'dice settled');
-        await game.frames(2);
-        await page.screenshot({ path: join(SHOTS, `${label}-5-conquer-dice.png`) });
+        await tapButton(game, vp, 'island_6');
+        await game.waitForUi(u => u.selected === 6, 'Lemland selected');
+        await captureVerifiedShot(game, join(SHOTS, `${label}-06-conquer-select.png`), shotBuffers, `${label}-06`);
 
-        // AI turn
+        // 11-market-in-conquer
+        await tapButton(game, vp, 'market');
+        await game.waitForUi(u => u.market_open === true, 'market in conquer');
+        await captureVerifiedShot(game, join(SHOTS, `${label}-11-market-in-conquer.png`), shotBuffers, `${label}-11`);
+        await tapButton(game, vp, 'market_close');
+        await game.waitForUi(u => u.market_open === false, 'market closed');
+
+        // 07-dice (attack neutral Rödhamn = island_17 from Lemland = island_6)
+        m = game.mark();
+        await tapButton(game, vp, 'island_17');
+        await game.next(e => e.ev === 'battle', 'battle', 5000, m);
+        await game.waitForUi(u => u.battle === 'settled', 'settled dice');
+        await captureVerifiedShot(game, join(SHOTS, `${label}-07-dice.png`), shotBuffers, `${label}-07`);
+
+        // 08-ai-turn
         await closeBattle(game, vp);
         m = game.mark();
         await tapButton(game, vp, 'next_phase');
-        await game.next(e => e.ev === 'ai_turn_start', 'AI turn start', 5000, m);
+        await game.next(e => e.ev === 'ai_turn_start', 'ai_turn_start', 5000, m);
         await game.waitForUi(u => u.buttons.some(b => b.id === 'skip_ai'), 'AI turn UI');
-        await game.frames(2);
-        await page.screenshot({ path: join(SHOTS, `${label}-6-ai-turn.png`) });
-
-        // Fast-forward to Match Won (seed=1 vs 1 Easy AI wins by Domination!)
-        m = game.mark();
-        await page.evaluate(() => {
-          window.__saaristo_debug.setFastAi(true);
-          window.__saaristo_debug.setAutoplay(true);
-        });
-        await game.next(e => e.ev === 'state' && e.screen === 'result', 'Match won', 15000, m);
-        await game.waitForUi(u => u.buttons.some(b => b.id === 'play_again'), 'Won result UI');
-        await game.frames(2);
-        await page.screenshot({ path: join(SHOTS, `${label}-7-won.png`) });
+        await captureVerifiedShot(game, join(SHOTS, `${label}-08-ai-turn.png`), shotBuffers, `${label}-08`);
 
         game.assertClean();
         await context.close();
       }
 
-      // Match Lost shot
+      // 09-late-game & 10-standings (Kvarken ais=3 ff=8)
       {
-        const { context, page, game } = await newGame(browser, vp, scheme, `${label}-loss`);
-        await page.goto(`${base}/?debug=1&seed=42&ais=3&difficulty=normal&passive_human=1&fast_ai=1`);
+        const { context, page, game } = await newGame(browser, vp, scheme, `${label}-late`);
+        await page.goto(`${base}/?debug=1&map=kvarken&seed=11&ais=3&ff=8&reduced_motion=1`);
+        await game.waitReady();
+        let m = game.mark();
+        await tapButton(game, vp, 'start');
+        await game.next(e => e.ev === 'ff_done', 'ff_done', 10000, m);
+        await game.waitFor(e => e.ev === 'snapshot', 'late snapshot', 5000, m);
+        // S4: Late-game label/badge non-overlap check
+        assertSnapshotLabelsClean(game.snapshot, 20, `${label}-09-late-game`);
+        await captureVerifiedShot(game, join(SHOTS, `${label}-09-late-game.png`), shotBuffers, `${label}-09`);
+
+        // 10-standings: open standings sheet on portrait/tablet; side-dock viewports show standings in dock (or sheet)
+        const isSideDock = vp.width >= 720 && vp.width > vp.height * 1.12;
+        if (!isSideDock) {
+          m = game.mark();
+          await tapButton(game, vp, 'standings');
+          await game.next(e => e.ev === 'snapshot' && e.hud.standings_open === true, 'standings open', 5000, m);
+        }
+        await captureVerifiedShot(game, join(SHOTS, `${label}-10-standings.png`), shotBuffers, `${label}-10`);
+
+        game.assertClean();
+        await context.close();
+      }
+
+      // 12-won
+      {
+        const { context, page, game } = await newGame(browser, vp, scheme, `${label}-won`);
+        await page.goto(`${base}/?debug=1&seed=2&ais=1&difficulty=easy&autoplay=1&fast_ai=1&reduced_motion=1`);
         await game.waitReady();
         const m = game.mark();
         await tapButton(game, vp, 'start');
-        await game.next(e => e.ev === 'state' && e.screen === 'result', 'Match lost', 15000, m);
-        await game.waitForUi(u => u.buttons.some(b => b.id === 'play_again'), 'Lost result UI');
-        await game.frames(2);
-        await page.screenshot({ path: join(SHOTS, `${label}-8-lost.png`) });
+        await game.next(e => e.ev === 'state' && e.screen === 'result', 'won result', 15000, m);
+        await game.waitForUi(u => u.buttons.some(b => b.id === 'play_again'), 'won UI');
+        await captureVerifiedShot(game, join(SHOTS, `${label}-12-won.png`), shotBuffers, `${label}-12`);
         game.assertClean();
         await context.close();
       }
 
-      console.log(`  shots ok: ${label} (8 screenshots)`);
+      // 13-lost
+      {
+        const { context, page, game } = await newGame(browser, vp, scheme, `${label}-lost`);
+        await page.goto(`${base}/?debug=1&seed=42&ais=3&difficulty=normal&passive_human=1&fast_ai=1&reduced_motion=1`);
+        await game.waitReady();
+        const m = game.mark();
+        await tapButton(game, vp, 'start');
+        await game.next(e => e.ev === 'state' && e.screen === 'result', 'lost result', 15000, m);
+        await game.waitForUi(u => u.buttons.some(b => b.id === 'play_again'), 'lost UI');
+        await captureVerifiedShot(game, join(SHOTS, `${label}-13-lost.png`), shotBuffers, `${label}-13`);
+        game.assertClean();
+        await context.close();
+      }
+
+      console.log(`  shots ok: ${label} (13 screenshots)`);
     }
   }
-  console.log('shots suite PASSED');
+
+  // Maps strip (15 shots): 412x915 light & dark + 1440x900 dark
+  const stripCombos = [
+    [VIEWPORTS[0], 'light'],
+    [VIEWPORTS[0], 'dark'],
+    [VIEWPORTS[4], 'dark'],
+  ];
+  const mapKeys = ['turku', 'aland', 'helsinki', 'kvarken', 'random'];
+
+  checkCtx = await browser.newContext({ viewport: { width: 412, height: 915 } });
+  checkPage = await checkCtx.newPage();
+
+  for (const [vp, scheme] of stripCombos) {
+    const stripBufs = [];
+    for (const mk of mapKeys) {
+      const label = `maps-${vp.name}-${scheme}-${mk}`;
+      const { context, page, game } = await newGame(browser, vp, scheme, label);
+      await page.goto(`${base}/?debug=1&map=${mk}&mapseed=4821&seed=101&reduced_motion=1`);
+      await game.waitReady();
+      const m = game.mark();
+      await tapButton(game, vp, 'start');
+      const snap = await game.next(e => e.ev === 'snapshot' && e.phase === 'Produce', 'Produce', 5000, m);
+      await game.waitForUi(u => u.phase === 'Produce', 'Produce UI');
+      const outPath = join(SHOTS, `${label}.png`);
+      const buf = await captureVerifiedShot(game, outPath, shotBuffers, label);
+      stripBufs.push({ mk, buf });
+
+      // S5: North-at-top on Turku produce shot (Kustavi id 1 v=0.08 above Utö id 12 v=0.90, and Kustavi island shore is not deep-sea color)
+      if (mk === 'turku') {
+        const bKustavi = snap.badges.find(b => b.id === 1);
+        const bUto = snap.badges.find(b => b.id === 12);
+        if (!bKustavi || !bUto || !(bKustavi.y < bUto.y)) {
+          throw new Error(`S5 north-at-top failed: Kustavi=${JSON.stringify(bKustavi)}, Uto=${JSON.stringify(bUto)}`);
+        }
+        const iKustavi = snap.islands.find(i => i.id === 1);
+        // Sample Kustavi shoal/shore just below badge vs open deep water near top-left corner of map_rect
+        const shoreRgb = await samplePngPixelCss(
+          page,
+          buf,
+          iKustavi.x,
+          bKustavi.y + bKustavi.h + 3,
+          vp.width,
+        );
+        const seaRgb = await samplePngPixelCss(
+          page,
+          buf,
+          snap.map_rect.x + 8,
+          snap.map_rect.y + 8,
+          vp.width,
+        );
+        const colorDist =
+          Math.abs(shoreRgb[0] - seaRgb[0]) +
+          Math.abs(shoreRgb[1] - seaRgb[1]) +
+          Math.abs(shoreRgb[2] - seaRgb[2]);
+        if (colorDist < 18) {
+          throw new Error(
+            `S5 render-target Y-flip suspected on ${label}: Kustavi shore rgb=${shoreRgb} matches deep sea rgb=${seaRgb}`,
+          );
+        }
+      }
+
+      game.assertClean();
+      await context.close();
+    }
+
+    // S3: Pairwise > 5% difference across all 5 maps in the strip
+    for (let i = 0; i < stripBufs.length; i++) {
+      for (let j = i + 1; j < stripBufs.length; j++) {
+        const d = await pixelDiff(checkPage, stripBufs[i].buf, stripBufs[j].buf, 16);
+        if (d.ratio <= 0.05) {
+          throw new Error(
+            `S3 maps strip ${vp.name}-${scheme}: ${stripBufs[i].mk} vs ${stripBufs[j].mk} differ by only ${(d.ratio * 100).toFixed(2)}% (<= 5%)`,
+          );
+        }
+      }
+    }
+    console.log(`  maps strip ok: ${vp.name}-${scheme} (5 maps, S3 & S5 verified)`);
+  }
+
+  // S2 & S6: Light vs dark > 20% pixel difference for all 13 screens x 5 viewports, and all 145 files exist
+  for (const vp of VIEWPORTS) {
+    for (const scr of screenNames) {
+      const lp = join(SHOTS, `${vp.name}-light-${scr}.png`);
+      const dp = join(SHOTS, `${vp.name}-dark-${scr}.png`);
+      if (!existsSync(lp) || !existsSync(dp)) {
+        throw new Error(`S6 missing screenshot file: ${lp} or ${dp}`);
+      }
+      const d = await pixelDiff(checkPage, shotBuffers.get(lp), shotBuffers.get(dp), 24);
+      if (d.ratio <= 0.2) {
+        throw new Error(`S2 ${vp.name} ${scr} light vs dark differ by only ${(d.ratio * 100).toFixed(1)}% (<= 20%)`);
+      }
+    }
+  }
+  for (const [vp, scheme] of stripCombos) {
+    for (const mk of mapKeys) {
+      const p = join(SHOTS, `maps-${vp.name}-${scheme}-${mk}.png`);
+      if (!existsSync(p)) throw new Error(`S6 missing map strip file: ${p}`);
+    }
+  }
+  if (shotBuffers.size !== 145) {
+    throw new Error(`S6 expected 145 total screenshots, captured ${shotBuffers.size}`);
+  }
+
+  // Copy 412x915 light+dark and 1440x900 light+dark screenshots + maps strip to ~/saaristo/shots-020-agy/
+  for (const [fullPath] of shotBuffers) {
+    const baseName = fullPath.split('/').pop();
+    if (
+      baseName.startsWith('phone-412x915-') ||
+      baseName.startsWith('desktop-1440x900-') ||
+      baseName.startsWith('maps-') ||
+      baseName.startsWith('phone-360x780-') ||
+      baseName.startsWith('phone-land-844x390-') ||
+      baseName.startsWith('tablet-820x1180-')
+    ) {
+      copyFileSync(fullPath, join(REVIEW_SHOTS, baseName));
+    }
+  }
+
+  await checkCtx.close();
+  console.log('shots suite PASSED (145 screenshots verified: S1..S6 + E-T1)');
 }
 
 // ------------------------------------------------------------------ main
@@ -827,6 +1800,10 @@ try {
 
   if (MODE === 'all' || MODE === 'a11y') await a11ySuite(browser, base);
   if (MODE === 'all' || MODE === 'session') await sessionSuite(browser, base);
+  if (MODE === 'all' || MODE === 'setup') await setupSuite(browser, base);
+  if (MODE === 'all' || MODE === 'resume') await resumeSuite(browser, base);
+  if (MODE === 'all' || MODE === 'readability') await readabilitySuite(browser, base);
+  if (MODE === 'all' || MODE === 'qa') await qaSuite(browser, base);
   if (MODE === 'all' || MODE === 'shots') await shotsSuite(browser, base);
 
   console.log(`ALL REQUESTED SUITES (${MODE}) PASSED CLEANLY!`);

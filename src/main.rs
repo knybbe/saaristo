@@ -3,30 +3,40 @@
 mod ai;
 mod audio;
 mod map;
+mod maps;
 mod platform;
 mod render;
 mod sim;
+mod terrain;
 mod ui;
 
 use macroquad::miniquad;
 use macroquad::prelude::*;
 
-use ai::{next_ai_action, AiTurnBudget};
+use ai::{next_ai_action, play_full_ai_turn, AiTurnBudget};
 use audio::{Audio, Sfx};
-use map::{are_adjacent, Good, ISLANDS, ISLAND_COUNT};
-use render::{draw_map, ActionHighlight, FloatingPopup, Layout, MapDrawState};
-use sim::{
-    Action, AiDifficulty, BattleResult, GameState, MatchOutcome, Phase, PlayerKind, PriceTrend,
-    SimEvent, WinReason, DEFAULT_ROUNDS,
+use map::{DefenceBonus, Good, MapDef, MapId};
+use maps::build_map;
+use render::{
+    compute_lane_highlights, compute_map_labels, draw_map, ActionHighlight, FloatingPopup, Layout,
+    MapDrawState, MapView,
 };
+use sim::{
+    plural, Action, AiDifficulty, BattleResult, GameState, MatchConfig, MatchOutcome, Phase,
+    PlayerKind, PriceTrend, RaiseBlock, Settings, SimEvent, WinReason, DEFAULT_ROUNDS,
+};
+use terrain::{draw_map_preview, TerrainCache, TerrainGeom};
 use ui::{
-    draw_die, draw_good_icon, draw_speaker_icon, draw_trend_arrow, focus_ring, Align, Theme, Ui,
+    draw_arrow_icon, draw_die, draw_good_icon, draw_speaker_icon, draw_swords_icon,
+    draw_trend_arrow, draw_zoom_reset_icon, focus_ring, Align, Theme, Ui,
 };
 
 const VERSION: &str = env!("CARGO_PKG_VERSION");
 const GIT_SHA: &str = env!("SAARISTO_GIT_SHA");
 const BEST_KEY: &str = "saaristo-best-v1";
 const MUTE_KEY: &str = "saaristo-muted-v1";
+const SAVE_KEY: &str = "saaristo-save-v2";
+const SETTINGS_KEY: &str = "saaristo-settings-v2";
 
 // Accessibility action codes shared between Rust (`saaristo_sync`) and JS (`saaristo_action`).
 const ACT_START: i32 = 1;
@@ -45,12 +55,25 @@ const ACT_BATTLE_STOP: i32 = 13;
 const ACT_SKIP_AI: i32 = 14;
 const ACT_PLAY_AGAIN: i32 = 15;
 const ACT_TO_TITLE: i32 = 16;
+const ACT_SET_MAP: i32 = 17;
+const ACT_RESUME: i32 = 18;
+const ACT_DISCARD_SAVE: i32 = 19;
+const ACT_TOGGLE_STANDINGS: i32 = 20;
+const ACT_MARKET: i32 = 21;
+const ACT_BUY_MISSING: i32 = 22;
+const ACT_ZOOM: i32 = 23;
+const ACT_MAP_RESEED: i32 = 24;
+const ACT_HELP_PAGE: i32 = 25;
 
 // Debug command codes (`window.__saaristo_debug` -> `saaristo_debug_cmd`, active only with `?debug=1`).
 const DBG_AUTOPLAY: i32 = 1;
 const DBG_FAST_AI: i32 = 2;
 const DBG_PASSIVE_HUMAN: i32 = 3;
 const DBG_SET_SEED: i32 = 4;
+const DBG_FAST_FORWARD: i32 = 5;
+const DBG_SET_MAP: i32 = 6;
+const DBG_FREEZE_WAVES: i32 = 7;
+const DBG_SET_MAP_SEED: i32 = 8;
 
 fn window_conf() -> Conf {
     Conf {
@@ -149,6 +172,15 @@ impl miniquad::EventHandler for InputCollector {
     }
 }
 
+struct A11yBtn {
+    id: String,
+    label: String,
+    code: i32,
+    arg: i32,
+    pressed: Option<bool>,
+    disabled: bool,
+}
+
 struct App {
     ui: Ui,
     input_sub: usize,
@@ -156,15 +188,40 @@ struct App {
     ui_touch: Option<u64>,
     touch_pos: Vec2,
     press_at: Option<Vec2>,
+    prev_mouse_pos: Vec2,
+    active_touches: Vec<(u64, Vec2)>,
+    pinch_prev: Option<(Vec2, f32)>,
+    pinch_cooldown: bool,
+    panning_water: bool,
+    last_water_tap: Option<(f32, Vec2)>,
     audio: Audio,
     screen: Screen,
     help_open: bool,
+    help_page: u8,
+    standings_open: bool,
+    standings_sheet_rect: Option<Rect>,
+    conquer_market_open: bool,
     ai_count: usize,
     difficulty: AiDifficulty,
+    selected_map: MapId,
+    rseed: u32,
+    setup_map: MapDef,
+    setup_geom: TerrainGeom,
+    setup_preview_gs: GameState,
     max_rounds: u32,
     next_seed: u64,
     fixed_seed: Option<u64>,
     gs: GameState,
+    game_geom: TerrainGeom,
+    game_cache: TerrainCache,
+    bg_cache: TerrainCache,
+    view: MapView,
+    terrain_zoom_bucket: u8,
+    zoom_settle_t: f32,
+    eased_map_h: Option<f32>,
+    dock_slack_px: i32,
+    last_battle_dice_rects: Vec<Rect>,
+    saved_game: Option<GameState>,
     selected: Option<usize>,
     cursor: Option<usize>,
     popups: Vec<FloatingPopup>,
@@ -175,13 +232,17 @@ struct App {
     hint_t: f32,
     best: BestRecord,
     new_best: bool,
-    // Accessibility & debug telemetry tracking
     last_a11y_sig: String,
     pending_announce: Option<String>,
     debug: bool,
     autoplay: bool,
     fast_ai: bool,
     passive_human: bool,
+    force_save: bool,
+    force_reduced_motion: bool,
+    freeze_waves: bool,
+    ff_on_start: u32,
+    in_ff: bool,
     last_logged_focus: Option<String>,
     last_ui_sig: String,
     time: f32,
@@ -192,23 +253,41 @@ impl App {
         let muted = platform::store_get(MUTE_KEY).is_some_and(|v| v.trim() == "1");
         let debug = platform::query_int("debug") == Some(1);
 
-        let mut ai_count = 2usize;
-        let mut difficulty = AiDifficulty::Normal;
+        let settings = platform::store_get(SETTINGS_KEY)
+            .map(|s| Settings::parse(&s))
+            .unwrap_or_default();
+
+        let mut ai_count = settings.ais;
+        let mut difficulty = settings.diff;
+        let mut rseed = settings.rseed;
+        let mut selected_map = settings.map;
         let mut max_rounds = DEFAULT_ROUNDS;
         let mut fixed_seed = None;
         let mut autoplay = false;
         let mut fast_ai = false;
         let mut passive_human = false;
+        let mut force_save = false;
+        let mut force_reduced_motion = false;
+        let mut ff_on_start = 0u32;
 
         if debug {
             if let Some(n) = platform::query_int("ais") {
                 ai_count = (n as usize).clamp(1, 3);
             }
             if let Some(d) = platform::query_str("difficulty") {
-                if d.eq_ignore_ascii_case("easy") {
-                    difficulty = AiDifficulty::Easy;
-                } else if d.eq_ignore_ascii_case("normal") {
-                    difficulty = AiDifficulty::Normal;
+                if let Some(parsed) = AiDifficulty::from_key(&d) {
+                    difficulty = parsed;
+                }
+            }
+            if let Some(ms) = platform::query_int("mapseed") {
+                rseed = ms as u32;
+                if matches!(selected_map, MapId::Random(_)) {
+                    selected_map = MapId::Random(rseed);
+                }
+            }
+            if let Some(m) = platform::query_str("map") {
+                if let Some(mid) = MapId::from_key(&m, rseed) {
+                    selected_map = mid;
                 }
             }
             if let Some(r) = platform::query_int("rounds") {
@@ -219,9 +298,16 @@ impl App {
             if let Some(s) = platform::query_int("seed") {
                 fixed_seed = Some(s as u64);
             }
+            if let Some(ff) = platform::query_int("ff") {
+                if ff >= 1 {
+                    ff_on_start = ff as u32;
+                }
+            }
             autoplay = platform::query_int("autoplay") == Some(1);
             fast_ai = platform::query_int("fast_ai") == Some(1);
             passive_human = platform::query_int("passive_human") == Some(1);
+            force_save = platform::query_int("save") == Some(1);
+            force_reduced_motion = platform::query_int("reduced_motion") == Some(1);
         }
 
         let init_seed = fixed_seed.unwrap_or_else(|| {
@@ -229,7 +315,44 @@ impl App {
             now_ms ^ 0x5AA7_1570_2026
         });
 
-        let (gs, _) = GameState::new(init_seed, ai_count, difficulty, max_rounds);
+        let setup_map = build_map(selected_map);
+        let setup_geom = TerrainGeom::build(&setup_map);
+        let (setup_preview_gs, _) = GameState::new(&MatchConfig {
+            seed: init_seed,
+            ai_count,
+            difficulty,
+            max_rounds,
+            map: selected_map,
+        });
+        let gs = setup_preview_gs.clone();
+        let game_geom = TerrainGeom::build(&gs.map);
+
+        let mut saved_game = None;
+        let mut discarded_reason: Option<String> = None;
+        if let Some(raw_save) = platform::store_get(SAVE_KEY) {
+            let first_line = raw_save.lines().next().unwrap_or("").trim();
+            if !first_line.is_empty() {
+                match GameState::deserialize(first_line) {
+                    Ok(sgs) => {
+                        if sgs.outcome.is_some() {
+                            discarded_reason = Some("match already finished".into());
+                        } else if sgs.players.first().map(|p| p.kind) != Some(PlayerKind::Human) {
+                            discarded_reason = Some("seat 0 not human".into());
+                        } else {
+                            saved_game = Some(sgs);
+                        }
+                    }
+                    Err(e) => {
+                        discarded_reason = Some(e.to_string());
+                    }
+                }
+            } else {
+                discarded_reason = Some("empty save".into());
+            }
+            if discarded_reason.is_some() {
+                platform::store_remove(SAVE_KEY);
+            }
+        }
 
         let input_sub = {
             simulate_mouse_with_touch(false);
@@ -243,15 +366,40 @@ impl App {
             ui_touch: None,
             touch_pos: vec2(-1000.0, -1000.0),
             press_at: None,
+            prev_mouse_pos: vec2(0.0, 0.0),
+            active_touches: Vec::new(),
+            pinch_prev: None,
+            pinch_cooldown: false,
+            panning_water: false,
+            last_water_tap: None,
             audio: Audio::new(muted),
             screen: Screen::Title,
             help_open: false,
+            help_page: 0,
+            standings_open: false,
+            standings_sheet_rect: None,
+            conquer_market_open: false,
             ai_count,
             difficulty,
+            selected_map,
+            rseed,
+            setup_map,
+            setup_geom,
+            setup_preview_gs,
             max_rounds,
             next_seed: init_seed,
             fixed_seed,
             gs,
+            game_geom,
+            game_cache: TerrainCache::default(),
+            bg_cache: TerrainCache::default(),
+            view: MapView::default(),
+            terrain_zoom_bucket: 2,
+            zoom_settle_t: 0.0,
+            eased_map_h: None,
+            dock_slack_px: 0,
+            last_battle_dice_rects: Vec::new(),
+            saved_game,
             selected: None,
             cursor: None,
             popups: Vec::new(),
@@ -268,12 +416,176 @@ impl App {
             autoplay,
             fast_ai,
             passive_human,
+            force_save,
+            force_reduced_motion,
+            freeze_waves: false,
+            ff_on_start,
+            in_ff: false,
             last_logged_focus: None,
             last_ui_sig: String::new(),
             time: 0.0,
         };
+        if let Some(why) = discarded_reason {
+            app.debug_log(&format!(
+                "{{\"ev\":\"save_discarded\",\"why\":\"{}\"}}",
+                json_escape(&why)
+            ));
+        }
         app.log_state();
         app
+    }
+
+    fn persist_settings(&self) {
+        let s = Settings {
+            ais: self.ai_count,
+            diff: self.difficulty,
+            map: self.selected_map,
+            rseed: self.rseed,
+        };
+        platform::store_set(SETTINGS_KEY, &s.encode());
+    }
+
+    fn set_selected_map(&mut self, id: MapId, persist: bool) {
+        self.selected_map = id;
+        if let MapId::Random(s) = id {
+            self.rseed = s;
+        }
+        self.setup_map = build_map(id);
+        self.setup_geom = TerrainGeom::build(&self.setup_map);
+        let (pgs, _) = GameState::new(&MatchConfig {
+            seed: 1,
+            ai_count: self.ai_count,
+            difficulty: self.difficulty,
+            max_rounds: self.max_rounds,
+            map: id,
+        });
+        self.setup_preview_gs = pgs;
+        if persist {
+            self.persist_settings();
+        }
+    }
+
+    fn reseed_random_map(&mut self) {
+        let now_mix = ((miniquad::date::now() * 1000.0) as u32) ^ (self.time.to_bits());
+        let mut next = self
+            .rseed
+            .wrapping_mul(1664525)
+            .wrapping_add(1013904223)
+            ^ (now_mix & 0xFFFF);
+        next = (next % 9000) + 1000;
+        if next == self.rseed {
+            next = (next % 9000) + 1001;
+        }
+        self.rseed = next;
+        self.set_selected_map(MapId::Random(next), true);
+    }
+
+    fn write_save(&mut self) {
+        if self.gs.outcome.is_some() {
+            return;
+        }
+        if self.debug && (self.autoplay || self.in_ff) && !self.force_save {
+            return;
+        }
+        let ai_cnt = self.gs.players.len().saturating_sub(1);
+        let diff_k = self.gs.difficulty().unwrap_or(self.difficulty).key();
+        let map_k = self.gs.map.id.key();
+        let ts = (miniquad::date::now() * 1000.0) as u64;
+        let payload = format!(
+            "{}\nais={ai_cnt};diff={diff_k};map={map_k};ts={ts}",
+            self.gs.serialize()
+        );
+        platform::store_set(SAVE_KEY, &payload);
+        self.saved_game = Some(self.gs.clone());
+        self.debug_log(&format!("{{\"ev\":\"save\",\"round\":{}}}", self.gs.round));
+    }
+
+    fn clear_save(&mut self) {
+        self.saved_game = None;
+        platform::store_remove(SAVE_KEY);
+    }
+
+    fn resume_save(&mut self) {
+        let Some(saved) = self.saved_game.clone() else {
+            return;
+        };
+        self.audio.start();
+        self.audio.play(Sfx::Click);
+        self.gs = saved;
+        self.game_geom = TerrainGeom::build(&self.gs.map);
+        self.screen = Screen::Game;
+        self.help_open = false;
+        self.standings_open = false;
+        self.conquer_market_open = false;
+        self.selected = None;
+        self.cursor = None;
+        self.popups.clear();
+        self.highlight = None;
+        self.battle = None;
+        self.ai_step = None;
+        self.eased_map_h = None;
+        self.reset_view();
+        let r = self.gs.round;
+        self.pending_announce = Some(format!("Resumed round {r}"));
+        self.debug_log(&format!("{{\"ev\":\"resume\",\"round\":{r}}}"));
+        self.log_state();
+        let layout = self.current_layout();
+        self.log_snapshot(&layout);
+    }
+
+    fn reset_view(&mut self) {
+        self.view = MapView::default();
+        self.terrain_zoom_bucket = 2;
+        self.zoom_settle_t = 0.0;
+    }
+
+    fn zoom_around(&mut self, anchor: Vec2, new_zoom: f32, map_rect: Rect) {
+        let nz = new_zoom.clamp(1.0, 2.5);
+        if (nz - self.view.zoom).abs() < 1e-4 {
+            return;
+        }
+        let mc = map_rect.center();
+        let world_off = (anchor - mc - self.view.pan) / self.view.zoom;
+        self.view.zoom = nz;
+        if nz <= 1.001 {
+            self.view.zoom = 1.0;
+            self.view.pan = Vec2::ZERO;
+            self.terrain_zoom_bucket = 2;
+            self.zoom_settle_t = 0.0;
+        } else {
+            self.view.pan = anchor - mc - world_off * nz;
+            self.view.clamp_pan(map_rect);
+            self.zoom_settle_t = 0.25;
+        }
+    }
+
+    fn ensure_island_visible(&mut self, id: usize) {
+        if self.view.zoom <= 1.01 || id >= self.gs.map.len() {
+            return;
+        }
+        let layout = self.current_layout();
+        let mr = layout.map_rect;
+        let p = layout.island_pos(&self.gs.map, id, self.view);
+        let pad = 36.0;
+        if p.x < mr.x + pad {
+            self.view.pan.x += (mr.x + pad) - p.x;
+        } else if p.x > mr.right() - pad {
+            self.view.pan.x -= p.x - (mr.right() - pad);
+        }
+        if p.y < mr.y + pad {
+            self.view.pan.y += (mr.y + pad) - p.y;
+        } else if p.y > mr.bottom() - pad {
+            self.view.pan.y -= p.y - (mr.bottom() - pad);
+        }
+        self.view.clamp_pan(mr);
+    }
+
+    fn waves_frozen(&self) -> bool {
+        self.freeze_waves || self.force_reduced_motion || platform::reduced_motion()
+    }
+
+    fn total_terrain_builds(&self) -> u32 {
+        self.game_cache.builds + self.bg_cache.builds
     }
 
     fn debug_log(&self, json_body: &str) {
@@ -296,14 +608,63 @@ impl App {
                 Screen::Result => "result",
             }
         };
+        let active_map = if self.screen == Screen::Title {
+            &self.setup_map
+        } else {
+            &self.gs.map
+        };
+        let active_diff = if self.screen == Screen::Title {
+            self.difficulty
+        } else {
+            self.gs.difficulty().unwrap_or(self.difficulty)
+        };
         self.debug_log(&format!(
-            "{{\"ev\":\"state\",\"screen\":\"{scr}\",\"ais\":{},\"difficulty\":\"{}\"}}",
+            "{{\"ev\":\"state\",\"screen\":\"{scr}\",\"ais\":{},\"difficulty\":\"{}\",\"map\":\"{}\",\"map_seed\":{},\"n_islands\":{},\"dom_target\":{},\"version\":\"{VERSION}\",\"has_save\":{}}}",
             self.ai_count,
-            match self.difficulty {
-                AiDifficulty::Easy => "easy",
-                AiDifficulty::Normal => "normal",
-            }
+            active_diff.key(),
+            active_map.id.key(),
+            active_map.id.seed(),
+            active_map.len(),
+            active_map.domination_target(),
+            self.saved_game.is_some()
         ));
+    }
+
+    fn compute_battle_dice_rects(&self, dr: Rect, res: &BattleResult) -> Vec<Rect> {
+        let desk = self.is_desktop_wide() && dr.w >= 380.0;
+        let pad = if desk { 14.0 } else { 12.0 };
+        let ix = dr.x + pad;
+        let iw = dr.w - pad * 2.0;
+        let btn_y = dr.bottom() - 48.0 - 10.0;
+        let arena_top = dr.y + if desk { 38.0 } else { 32.0 };
+        let arena_h = (btn_y - arena_top - 10.0).clamp(112.0, 152.0);
+        let pad_in = if desk { 12.0 } else { 8.0 };
+        let ax = ix + pad_in;
+        let aw = iw - pad_in * 2.0;
+
+        let want_die = if dr.w < 620.0 { 44.0f32 } else { 52.0f32 };
+        let gap = 6.0f32;
+        let total_dice = (res.att_dice.len() + res.def_dice.len()).max(2) as f32;
+        let max_fit = ((aw - 18.0 - gap * (total_dice - 1.0)) / total_dice).max(44.0);
+        let die_s = want_die.min(max_fit).max(44.0);
+        let die_y = (arena_top + if desk { 30.0 } else { 26.0 }).round();
+
+        let mut rects = Vec::with_capacity(res.att_dice.len() + res.def_dice.len());
+        for i in 0..res.att_dice.len() {
+            rects.push(Rect::new(
+                (ax + i as f32 * (die_s + gap)).round(),
+                die_y,
+                die_s,
+                die_s,
+            ));
+        }
+        let def_n = res.def_dice.len();
+        for i in 0..def_n {
+            let rx = ax + aw - (def_n - i) as f32 * die_s - (def_n - 1 - i) as f32 * gap;
+            rects.push(Rect::new(rx.round(), die_y, die_s, die_s));
+        }
+        let _ = arena_h;
+        rects
     }
 
     fn log_snapshot(&self, layout: &Layout) {
@@ -330,39 +691,163 @@ impl App {
                 PriceTrend::Flat => "Flat",
             })
             .collect();
-        let mut isl_json = String::with_capacity(768);
-        for id in 0..ISLAND_COUNT {
+
+        let n = self.gs.map.len();
+        let mut isl_json = String::with_capacity(n * 96);
+        for id in 0..n {
             if id > 0 {
                 isl_json.push(',');
             }
+            let def = &self.gs.map.islands[id];
             let ist = self.gs.islands[id];
-            let pos = layout.island_pos(id);
-            let hr = layout.island_hit_rect(id);
-            let own = ist.owner.map(|o| o.to_string()).unwrap_or_else(|| "null".into());
+            let pos = layout.island_pos(&self.gs.map, id, self.view);
+            let hr = layout.island_hit_rect(&self.gs.map, id, self.view);
+            let own = ist
+                .owner
+                .map(|o| o.to_string())
+                .unwrap_or_else(|| "null".into());
             isl_json.push_str(&format!(
-                "{{\"id\":{},\"name\":\"{}\",\"owner\":{},\"units\":{},\"x\":{},\"y\":{},\"r\":{}}}",
+                "{{\"id\":{},\"name\":\"{}\",\"owner\":{},\"units\":{},\"cap\":{},\"size\":\"{}\",\"x\":{},\"y\":{},\"r\":{}}}",
                 id,
-                ISLANDS[id].name,
+                json_escape(&def.name),
                 own,
                 ist.units,
+                def.size.capacity(),
+                def.size.name(),
                 pos.x.round() as i32,
                 pos.y.round() as i32,
                 (hr.w * 0.5).round() as i32
             ));
         }
-        let (winner_str, reason_str) = match self.gs.outcome {
-            Some(o) => (
-                o.winner.to_string(),
-                format!("\"{}\"", match o.reason {
-                    WinReason::Domination => "Domination",
-                    WinReason::Wealth => "Wealth",
-                    WinReason::Elimination => "Elimination",
-                }),
-            ),
-            None => ("null".into(), "null".into()),
+
+        let focused_island = self
+            .focused_control_id()
+            .as_deref()
+            .and_then(|s| s.strip_prefix("island_"))
+            .and_then(|s| s.parse::<usize>().ok());
+        let battle_pair = self.battle.as_ref().map(|b| (b.res.from, b.res.to));
+        let (badges, labels) = compute_map_labels(
+            &self.ui,
+            layout,
+            &self.gs,
+            self.view,
+            self.selected,
+            self.cursor,
+            focused_island,
+            battle_pair,
+        );
+
+        let mut badges_json = String::with_capacity(n * 44);
+        for (i, b) in badges.iter().enumerate() {
+            if i > 0 {
+                badges_json.push(',');
+            }
+            badges_json.push_str(&format!(
+                "{{\"id\":{},\"x\":{},\"y\":{},\"w\":{},\"h\":{}}}",
+                b.id,
+                b.rect.x.round() as i32,
+                b.rect.y.round() as i32,
+                b.rect.w.round() as i32,
+                b.rect.h.round() as i32
+            ));
+        }
+
+        let mut labels_json = String::with_capacity(n * 56);
+        for (i, l) in labels.iter().enumerate() {
+            if i > 0 {
+                labels_json.push(',');
+            }
+            labels_json.push_str(&format!(
+                "{{\"id\":{},\"x\":{},\"y\":{},\"w\":{},\"h\":{},\"mode\":\"{}\"}}",
+                l.id,
+                l.rect.x.round() as i32,
+                l.rect.y.round() as i32,
+                l.rect.w.round() as i32,
+                l.rect.h.round() as i32,
+                l.mode.as_str()
+            ));
+        }
+
+        let lanes_hl = compute_lane_highlights(&self.gs, self.selected);
+        let mut lanes_json = String::new();
+        for (i, hl) in lanes_hl.iter().enumerate() {
+            if i > 0 {
+                lanes_json.push(',');
+            }
+            lanes_json.push_str(&format!(
+                "{{\"from\":{},\"to\":{},\"kind\":\"{}\",\"style\":\"{}\"}}",
+                hl.from, hl.to, hl.kind, hl.style
+            ));
+        }
+
+        let mut strip_json = String::new();
+        for (i, pl) in self.gs.players.iter().enumerate() {
+            if i > 0 {
+                strip_json.push(',');
+            }
+            strip_json.push_str(&format!(
+                "{{\"badge\":\"{}\",\"islands\":{},\"wealth\":{}}}",
+                pl.badge,
+                self.gs.owned_count(pl.id),
+                self.gs.wealth(pl.id)
+            ));
+        }
+
+        let battle_rects_json = if let Some(b) = &self.battle {
+            let rects = self.compute_battle_dice_rects(layout.dock_rect, &b.res);
+            let mut dj = String::new();
+            for (i, r) in rects.iter().enumerate() {
+                if i > 0 {
+                    dj.push(',');
+                }
+                dj.push_str(&format!(
+                    "{{\"x\":{},\"y\":{},\"w\":{},\"h\":{}}}",
+                    r.x.round() as i32,
+                    r.y.round() as i32,
+                    r.w.round() as i32,
+                    r.h.round() as i32
+                ));
+            }
+            format!("{{\"dice\":[{dj}]}}")
+        } else {
+            "null".to_string()
         };
+
+        let (winner_str, reason_str, result_json) = match self.gs.outcome {
+            Some(o) => {
+                let (hl, rsn) = self.gs.outcome_text_for(0);
+                (
+                    o.winner.to_string(),
+                    format!(
+                        "\"{}\"",
+                        match o.reason {
+                            WinReason::Domination => "Domination",
+                            WinReason::Wealth => "Wealth",
+                            WinReason::Elimination => "Elimination",
+                        }
+                    ),
+                    format!(
+                        "{{\"headline\":\"{}\",\"reason\":\"{}\"}}",
+                        json_escape(&hl),
+                        json_escape(&rsn)
+                    ),
+                )
+            }
+            None => ("null".into(), "null".into(), "null".into()),
+        };
+
+        let rect_json = |r: Rect| -> String {
+            format!(
+                "{{\"x\":{},\"y\":{},\"w\":{},\"h\":{}}}",
+                r.x.round() as i32,
+                r.y.round() as i32,
+                r.w.round() as i32,
+                r.h.round() as i32
+            )
+        };
+
         self.debug_log(&format!(
-            "{{\"ev\":\"snapshot\",\"seed\":{},\"round\":{},\"max_rounds\":{},\"phase\":\"{}\",\"current\":{},\"current_kind\":\"{}\",\"marks\":{},\"goods\":[{},{},{}],\"prices\":[{},{},{}],\"sell_prices\":[{},{},{}],\"trends\":[\"{}\",\"{}\",\"{}\"],\"wealth\":[{}],\"islands\":[{}],\"winner\":{},\"reason\":{}}}",
+            "{{\"ev\":\"snapshot\",\"seed\":{},\"round\":{},\"max_rounds\":{},\"phase\":\"{}\",\"current\":{},\"current_kind\":\"{}\",\"marks\":{},\"goods\":[{},{},{}],\"prices\":[{},{},{}],\"sell_prices\":[{},{},{}],\"trends\":[\"{}\",\"{}\",\"{}\"],\"wealth\":[{}],\"islands\":[{}],\"labels\":[{}],\"badges\":[{}],\"lanes_hl\":[{}],\"map_rect\":{},\"top_rect\":{},\"dock_rect\":{},\"hud\":{{\"strip\":[{}],\"standings_open\":{}}},\"battle_rects\":{},\"result\":{},\"winner\":{},\"reason\":{}}}",
             self.gs.seed,
             self.gs.round,
             self.gs.max_rounds,
@@ -384,6 +869,16 @@ impl App {
             trends[2],
             wealth_list.join(","),
             isl_json,
+            labels_json,
+            badges_json,
+            lanes_json,
+            rect_json(layout.map_rect),
+            rect_json(layout.top_rect),
+            rect_json(layout.dock_rect),
+            strip_json,
+            self.standings_open,
+            battle_rects_json,
+            result_json,
             winner_str,
             reason_str
         ));
@@ -398,10 +893,19 @@ impl App {
             self.next_seed = self.next_seed.wrapping_add(0x9E37_79B9);
             self.next_seed ^ ((miniquad::date::now() * 1000.0) as u64)
         };
-        let (gs, evs) = GameState::new(seed, self.ai_count, self.difficulty, self.max_rounds);
+        let (gs, evs) = GameState::new(&MatchConfig {
+            seed,
+            ai_count: self.ai_count,
+            difficulty: self.difficulty,
+            max_rounds: self.max_rounds,
+            map: self.selected_map,
+        });
         self.gs = gs;
+        self.game_geom = TerrainGeom::build(&self.gs.map);
         self.screen = Screen::Game;
         self.help_open = false;
+        self.standings_open = false;
+        self.conquer_market_open = false;
         self.selected = None;
         self.cursor = None;
         self.popups.clear();
@@ -411,19 +915,96 @@ impl App {
         self.new_best = false;
         self.hint_msg.clear();
         self.hint_t = 0.0;
+        self.eased_map_h = None;
+        self.reset_view();
+
+        if self.ff_on_start > 0 {
+            let n_ff = self.ff_on_start;
+            self.run_fast_forward(n_ff);
+            return;
+        }
+
         self.handle_sim_events(&evs);
+        self.write_save();
         self.pending_announce = Some(format!(
-            "Match started against {} AI. Round 1, Produce phase.",
-            self.ai_count
+            "Match started on {} against {} AI ({}). Round 1, Produce phase.",
+            self.gs.map.id.display(),
+            self.ai_count,
+            self.difficulty.name()
         ));
         self.log_state();
         let layout = self.current_layout();
         self.log_snapshot(&layout);
     }
 
+    fn run_fast_forward(&mut self, rounds: u32) {
+        if rounds == 0 {
+            return;
+        }
+        self.in_ff = true;
+        let target_round = self.gs.round.saturating_add(rounds);
+        let mut safety = 0usize;
+        while self.gs.outcome.is_none()
+            && !(self.gs.round >= target_round
+                && self.gs.current == 0
+                && self.gs.phase == Phase::Produce)
+            && safety < 400
+        {
+            let diff = match self.gs.current_player().kind {
+                PlayerKind::Ai(d) => d,
+                _ => AiDifficulty::Normal,
+            };
+            play_full_ai_turn(&mut self.gs, diff);
+            safety += 1;
+        }
+        self.in_ff = false;
+        self.popups.clear();
+        self.highlight = None;
+        self.battle = None;
+        self.ai_step = None;
+        self.selected = None;
+        self.debug_log(&format!("{{\"ev\":\"ff_done\",\"round\":{}}}", self.gs.round));
+
+        if let Some(outcome) = self.gs.outcome {
+            self.finish_match(outcome);
+        } else {
+            if self.force_save {
+                self.write_save();
+            }
+            self.log_state();
+            let layout = self.current_layout();
+            self.log_snapshot(&layout);
+        }
+    }
+
+    fn target_dock_h(&self) -> f32 {
+        let sw = screen_width();
+        let sh = screen_height();
+        let top_h = if sw < 620.0 {
+            88.0
+        } else if sh < 450.0 {
+            48.0
+        } else {
+            56.0
+        };
+        let is_ai = self.gs.current != 0 || self.autoplay;
+        Layout::target_bottom_dock_h(
+            sh,
+            top_h,
+            self.gs.phase,
+            is_ai,
+            self.battle.is_some(),
+            self.conquer_market_open,
+        )
+    }
+
     fn current_layout(&self) -> Layout {
-        let tall = self.gs.phase == Phase::Trade || self.battle.is_some();
-        Layout::compute(screen_width(), screen_height(), tall)
+        Layout::compute(
+            screen_width(),
+            screen_height(),
+            self.target_dock_h(),
+            self.eased_map_h,
+        )
     }
 
     fn is_desktop_wide(&self) -> bool {
@@ -450,12 +1031,59 @@ impl App {
         });
     }
 
+    fn toggle_standings(&mut self) {
+        self.standings_open = !self.standings_open;
+        self.audio.play(Sfx::Click);
+        self.pending_announce = Some(if self.standings_open {
+            "Standings opened".into()
+        } else {
+            "Standings closed".into()
+        });
+        let layout = self.current_layout();
+        self.log_snapshot(&layout);
+    }
+
+    fn buy_missing_for_unit(&mut self) {
+        let Some(RaiseBlock::Missing { tar, fish, timber }) =
+            self.gs.raise_block(0, self.selected)
+        else {
+            return;
+        };
+        let cost = self.gs.missing_buy_cost(tar, fish, timber);
+        if self.gs.players[0].marks < cost {
+            self.show_hint(format!("Need {cost} mk to buy missing goods"));
+            return;
+        }
+        let mut all_evs = Vec::new();
+        for (g, count) in [(Good::Tar, tar), (Good::Fish, fish), (Good::Timber, timber)] {
+            for _ in 0..count {
+                if let Ok(evs) = self.gs.apply(Action::Buy(g)) {
+                    all_evs.extend(evs);
+                }
+            }
+        }
+        if !all_evs.is_empty() {
+            self.handle_sim_events(&all_evs);
+            if self.gs.outcome.is_none() {
+                self.write_save();
+                let layout = self.current_layout();
+                self.log_snapshot(&layout);
+            }
+        }
+    }
+
     fn apply_player_action(&mut self, action: Action) {
         match self.gs.apply(action) {
             Ok(evs) => {
+                if matches!(action, Action::NextPhase) {
+                    self.conquer_market_open = false;
+                }
                 self.handle_sim_events(&evs);
-                let layout = self.current_layout();
-                self.log_snapshot(&layout);
+                if self.gs.outcome.is_none() {
+                    self.write_save();
+                    let layout = self.current_layout();
+                    self.log_snapshot(&layout);
+                }
             }
             Err(reason) => {
                 self.show_hint(reason);
@@ -466,8 +1094,13 @@ impl App {
     fn handle_sim_events(&mut self, evs: &[SimEvent]) {
         for ev in evs {
             match ev {
-                SimEvent::Produced { player, island, good, amount } => {
-                    if *player == 0 {
+                SimEvent::Produced {
+                    player,
+                    island,
+                    good,
+                    amount,
+                } => {
+                    if *player == 0 && !self.in_ff {
                         self.popups.push(FloatingPopup {
                             island: *island,
                             good: *good,
@@ -477,17 +1110,17 @@ impl App {
                     }
                 }
                 SimEvent::Traded { player, .. } => {
-                    if *player == 0 {
+                    if *player == 0 && !self.in_ff {
                         self.audio.play(Sfx::Coin);
                     }
                 }
                 SimEvent::Raised { player, .. } => {
-                    if *player == 0 {
+                    if *player == 0 && !self.in_ff {
                         self.audio.play(Sfx::Build);
                     }
                 }
                 SimEvent::Moved { player, from, to } => {
-                    if *player == 0 {
+                    if *player == 0 && !self.in_ff {
                         self.audio.play(Sfx::Click);
                     }
                     self.highlight = Some(ActionHighlight {
@@ -504,7 +1137,7 @@ impl App {
                         attack: true,
                         t: 1.0,
                     });
-                    if self.debug {
+                    if self.debug && !self.in_ff {
                         if b.attacker == 0 {
                             self.last_ui_sig.clear();
                         }
@@ -522,29 +1155,34 @@ impl App {
                             b.conquered
                         ));
                     }
-                    if b.attacker == 0 && !self.autoplay {
-                        self.audio.play(if b.conquered { Sfx::Conquer } else { Sfx::Dice });
+                    if b.attacker == 0 && !self.autoplay && !self.in_ff {
+                        self.audio
+                            .play(if b.conquered { Sfx::Conquer } else { Sfx::Dice });
                         self.battle = Some(ActiveBattle {
                             res: b.clone(),
-                            roll_t: 0.42,
+                            roll_t: if self.waves_frozen() { 0.0 } else { 0.40 },
                         });
                     }
                 }
-                SimEvent::PhaseChanged { player, round, phase } => {
+                SimEvent::PhaseChanged {
+                    player,
+                    round,
+                    phase,
+                } => {
                     if *phase != Phase::Produce {
                         self.popups.clear();
                     }
-                    if *player == 0 && !self.autoplay {
-                        if *phase == Phase::Conquer {
-                            // Clear non-owned selection when entering Conquer so tap-own-then-neighbor is crisp.
-                            if self.selected.is_some_and(|s| self.gs.islands[s].owner != Some(0)) {
-                                self.selected = None;
-                            }
+                    if *phase != Phase::Conquer {
+                        self.conquer_market_open = false;
+                    }
+                    if *player == 0 && !self.autoplay && !self.in_ff {
+                        if *phase == Phase::Conquer
+                            && self.selected.is_some_and(|s| self.gs.islands[s].owner != Some(0))
+                        {
+                            self.selected = None;
                         }
-                        self.pending_announce = Some(format!(
-                            "Round {round}, {} phase",
-                            phase.name()
-                        ));
+                        self.pending_announce =
+                            Some(format!("Round {round}, {} phase", phase.name()));
                     }
                 }
                 SimEvent::GameOver(outcome) => {
@@ -556,7 +1194,6 @@ impl App {
     }
 
     fn finish_match(&mut self, outcome: MatchOutcome) {
-        // Close any active AI timer cleanly if the AI won mid-turn.
         if let Some(ai) = self.ai_step.take() {
             let elapsed_ms = ((miniquad::date::now() - ai.wall_start) * 1000.0).round() as i64;
             self.debug_log(&format!(
@@ -564,30 +1201,34 @@ impl App {
                 ai.seat, ai.round, elapsed_ms
             ));
         }
+        self.clear_save();
         self.battle = None;
+        self.standings_open = false;
+        self.conquer_market_open = false;
         self.screen = Screen::Result;
-        let reason_txt = self.gs.outcome_reason_text(outcome);
+
+        let (headline, reason_txt) = self.gs.outcome_text_for(0);
         if outcome.winner == 0 {
             let w = self.gs.wealth(0);
             self.new_best = self.best.record_win(w, self.gs.round, outcome.reason);
             self.audio.play(Sfx::Win);
-            self.pending_announce = Some(format!(
-                "Victory! You won by {reason_txt} with {w} marks wealth."
-            ));
         } else {
             self.new_best = false;
             self.audio.play(Sfx::Lose);
-            let wname = &self.gs.players[outcome.winner as usize].name;
-            self.pending_announce = Some(format!("Defeat. {wname} won by {reason_txt}."));
         }
+        self.pending_announce = Some(format!("{headline} {reason_txt}"));
         self.log_state();
         let layout = self.current_layout();
         self.log_snapshot(&layout);
     }
 
     fn on_island_tap(&mut self, id: usize) {
-        if id >= ISLAND_COUNT || self.screen != Screen::Game || self.help_open {
+        let n = self.gs.map.len();
+        if id >= n || self.screen != Screen::Game || self.help_open {
             return;
+        }
+        if self.standings_open {
+            self.standings_open = false;
         }
         if self.gs.current != 0 || self.autoplay {
             return;
@@ -605,37 +1246,49 @@ impl App {
         }
 
         if self.gs.phase != Phase::Conquer {
-            self.selected = if self.selected == Some(id) { None } else { Some(id) };
+            self.selected = if self.selected == Some(id) {
+                None
+            } else {
+                Some(id)
+            };
             self.audio.play(Sfx::Click);
+            let layout = self.current_layout();
+            self.log_snapshot(&layout);
             return;
         }
 
-        // Conquer phase tap rules:
-        // 1. Tap your island -> selects it (tap same island again -> deselects).
-        // 2. While your island is selected:
-        //    - Tap adjacent enemy/neutral -> Attack (requires >= 2 units).
-        //    - Tap adjacent owned -> Move 1 unit (if >= 2 units; else switch selection).
-        //    - Tap non-adjacent island -> switch selection.
         match self.selected {
             None => {
                 self.selected = Some(id);
                 self.audio.play(Sfx::Click);
+                let layout = self.current_layout();
+                self.log_snapshot(&layout);
             }
             Some(sel) if sel == id => {
                 self.selected = None;
                 self.audio.play(Sfx::Click);
+                let layout = self.current_layout();
+                self.log_snapshot(&layout);
             }
-            Some(sel) if self.gs.islands[sel].owner == Some(0) && are_adjacent(sel, id) => {
+            Some(sel)
+                if self.gs.islands[sel].owner == Some(0) && self.gs.map.are_adjacent(sel, id) =>
+            {
                 if self.gs.islands[id].owner == Some(0) {
                     if self.gs.islands[sel].units >= 2 {
-                        self.apply_player_action(Action::MoveUnit { from: sel, to: id });
-                        self.show_hint(format!(
-                            "Moved 1 unit: {} -> {}",
-                            ISLANDS[sel].name, ISLANDS[id].name
-                        ));
+                        let from_name = self.gs.map.islands[sel].name.clone();
+                        let to_name = self.gs.map.islands[id].name.clone();
+                        if self.gs.islands[id].units >= self.gs.capacity(id) {
+                            self.show_hint("Destination island full");
+                            self.audio.play(Sfx::Click);
+                        } else {
+                            self.apply_player_action(Action::MoveUnit { from: sel, to: id });
+                            self.show_hint(format!("Moved 1 unit: {from_name} -> {to_name}"));
+                        }
                     } else {
                         self.selected = Some(id);
                         self.audio.play(Sfx::Click);
+                        let layout = self.current_layout();
+                        self.log_snapshot(&layout);
                     }
                 } else if self.gs.islands[sel].units >= 2 {
                     self.apply_player_action(Action::Attack { from: sel, to: id });
@@ -647,6 +1300,8 @@ impl App {
             Some(_) => {
                 self.selected = Some(id);
                 self.audio.play(Sfx::Click);
+                let layout = self.current_layout();
+                self.log_snapshot(&layout);
             }
         }
     }
@@ -656,15 +1311,19 @@ impl App {
             return;
         }
 
-        // Debug passive-human mode: automatically advance human phases without acting.
         if self.gs.current == 0 && self.passive_human && !self.autoplay {
             self.battle = None;
             while self.gs.outcome.is_none() && self.gs.current == 0 {
-                let Ok(evs) = self.gs.apply(Action::NextPhase) else { break };
+                let Ok(evs) = self.gs.apply(Action::NextPhase) else {
+                    break;
+                };
                 self.handle_sim_events(&evs);
             }
-            let layout = self.current_layout();
-            self.log_snapshot(&layout);
+            if self.gs.outcome.is_none() {
+                self.write_save();
+                let layout = self.current_layout();
+                self.log_snapshot(&layout);
+            }
             return;
         }
 
@@ -681,7 +1340,6 @@ impl App {
             _ => AiDifficulty::Normal,
         };
 
-        // Start tracking this AI seat's turn if not already active.
         let need_init = self
             .ai_step
             .as_ref()
@@ -695,21 +1353,34 @@ impl App {
                 seat,
                 round,
                 wall_start: now,
-                step_wait: if self.fast_ai { 0.0 } else { 0.12 },
+                step_wait: if self.fast_ai && self.autoplay {
+                    0.0
+                } else if self.fast_ai {
+                    0.08
+                } else {
+                    0.12
+                },
                 budget: AiTurnBudget::default(),
                 status: format!("{} is collecting goods...", self.gs.players[seat].name),
                 last_battle: None,
             });
+            if !self.autoplay {
+                return;
+            }
         }
 
         if self.fast_ai {
+            if let Some(st) = &mut self.ai_step {
+                st.step_wait -= dt;
+                if st.step_wait > 0.0 {
+                    return;
+                }
+            }
             self.flush_current_ai_turn(false);
             return;
         }
 
         let elapsed = miniquad::date::now() - self.ai_step.as_ref().unwrap().wall_start;
-        // Hard wall-clock cap (0.95 s) guarantees every normal-speed AI turn finishes in < 1.3 s
-        // even under low frame rates on software WebGL (SwiftShader), while showing clear highlights.
         if elapsed >= 0.95 {
             self.flush_current_ai_turn(false);
             return;
@@ -722,14 +1393,13 @@ impl App {
             }
         }
 
-        // Execute one meaningful visual beat per step:
-        // - Trade phase: batch all trades into 1 beat so we don't spend 8 frames on coin clicks.
-        // - Conquer phase: batch raises/moves into 1 beat, then show each attack individually!
         self.step_one_ai_beat(diff);
     }
 
     fn step_one_ai_beat(&mut self, diff: AiDifficulty) {
-        let Some(mut st) = self.ai_step.take() else { return };
+        let Some(mut st) = self.ai_step.take() else {
+            return;
+        };
         let seat = st.seat;
         let round = st.round;
         let mut all_evs = Vec::new();
@@ -746,7 +1416,7 @@ impl App {
             Phase::Trade => {
                 let mut bought = 0;
                 let mut sold = 0;
-                for _ in 0..16 {
+                for _ in 0..24 {
                     if self.gs.phase != Phase::Trade || self.gs.outcome.is_some() {
                         break;
                     }
@@ -774,11 +1444,13 @@ impl App {
                 wait = 0.16;
             }
             Phase::Conquer => {
-                // Batch raises & moves until an Attack or End Turn is chosen.
                 let mut raised = 0;
                 let mut moved = 0;
-                for _ in 0..20 {
-                    if self.gs.current != seat || self.gs.round != round || self.gs.outcome.is_some() {
+                for _ in 0..32 {
+                    if self.gs.current != seat
+                        || self.gs.round != round
+                        || self.gs.outcome.is_some()
+                    {
                         break;
                     }
                     let act = next_ai_action(&self.gs, diff, &mut st.budget);
@@ -803,28 +1475,31 @@ impl App {
                                         st.status = if b.conquered {
                                             format!(
                                                 "{} conquered {}!",
-                                                self.gs.players[seat].name, ISLANDS[to].name
+                                                self.gs.players[seat].name,
+                                                self.gs.map.islands[to].name
                                             )
                                         } else {
                                             format!(
                                                 "{}: {} -> {}",
                                                 self.gs.players[seat].name,
-                                                ISLANDS[from].name,
-                                                ISLANDS[to].name
+                                                self.gs.map.islands[from].name,
+                                                self.gs.map.islands[to].name
                                             )
                                         };
                                     }
                                 }
                                 all_evs.extend(evs);
                             }
-                            wait = 0.18;
+                            wait = 0.16;
                             break;
                         }
                         _ => {
                             if raised + moved > 0 && st.last_battle.is_none() {
                                 st.status = format!(
-                                    "{}: +{} units, {} moves",
-                                    self.gs.players[seat].name, raised, moved
+                                    "{}: +{}, {} moves",
+                                    self.gs.players[seat].name,
+                                    plural(raised, "unit"),
+                                    moved
                                 );
                             }
                             if let Ok(evs) = self.gs.apply(Action::NextPhase) {
@@ -838,7 +1513,8 @@ impl App {
             }
         }
 
-        let turn_ended = self.gs.outcome.is_some() || self.gs.current != seat || self.gs.round != round;
+        let turn_ended =
+            self.gs.outcome.is_some() || self.gs.current != seat || self.gs.round != round;
         if turn_ended {
             let elapsed_ms = ((miniquad::date::now() - st.wall_start) * 1000.0).round() as i64;
             self.debug_log(&format!(
@@ -851,13 +1527,16 @@ impl App {
 
         self.handle_sim_events(&all_evs);
         if turn_ended && self.gs.outcome.is_none() {
+            self.write_save();
             let layout = self.current_layout();
             self.log_snapshot(&layout);
         }
     }
 
     fn flush_current_ai_turn(&mut self, skipped: bool) {
-        let Some(mut st) = self.ai_step.take() else { return };
+        let Some(mut st) = self.ai_step.take() else {
+            return;
+        };
         let seat = st.seat;
         let round = st.round;
         let diff = match self.gs.players[seat].kind {
@@ -869,7 +1548,7 @@ impl App {
         while self.gs.outcome.is_none()
             && self.gs.current == seat
             && self.gs.round == round
-            && safety < 80
+            && safety < 120
         {
             let act = next_ai_action(&self.gs, diff, &mut st.budget);
             match self.gs.apply(act) {
@@ -890,12 +1569,12 @@ impl App {
         ));
         self.handle_sim_events(&all_evs);
         if self.gs.outcome.is_none() {
+            self.write_save();
             let layout = self.current_layout();
             self.log_snapshot(&layout);
         }
     }
 
-    /// Skip button / Space: finishes current AI turn (and any remaining AI seats until Human's turn) immediately!
     fn skip_all_ai_turns(&mut self) {
         self.audio.play(Sfx::Click);
         for _ in 0..4 {
@@ -942,6 +1621,33 @@ impl App {
                         self.fixed_seed = None;
                     }
                 }
+                DBG_FAST_FORWARD => {
+                    let n = arg.max(0) as u32;
+                    if self.screen == Screen::Game {
+                        self.run_fast_forward(n);
+                    } else {
+                        self.ff_on_start = n;
+                    }
+                }
+                DBG_SET_MAP_SEED => {
+                    if arg >= 0 {
+                        self.rseed = arg as u32;
+                    }
+                }
+                DBG_SET_MAP => {
+                    let mid = match arg {
+                        0 => MapId::Turku,
+                        1 => MapId::Aland,
+                        2 => MapId::HelsinkiPorvoo,
+                        3 => MapId::Kvarken,
+                        _ => MapId::Random(self.rseed),
+                    };
+                    self.set_selected_map(mid, false);
+                    self.log_state();
+                }
+                DBG_FREEZE_WAVES => {
+                    self.freeze_waves = arg != 0;
+                }
                 _ => {}
             }
         }
@@ -958,24 +1664,87 @@ impl App {
                 }
                 ACT_SET_AIS => {
                     self.ai_count = (arg as usize).clamp(1, 3);
+                    self.persist_settings();
                     self.audio.play(Sfx::Click);
                     self.log_state();
                 }
                 ACT_SET_DIFF => {
-                    self.difficulty = if arg == 0 {
-                        AiDifficulty::Easy
-                    } else {
-                        AiDifficulty::Normal
+                    self.difficulty = match arg {
+                        0 => AiDifficulty::Easy,
+                        1 => AiDifficulty::Normal,
+                        2 => AiDifficulty::Hard,
+                        _ => AiDifficulty::Expert,
                     };
+                    self.persist_settings();
                     self.audio.play(Sfx::Click);
                     self.log_state();
+                }
+                ACT_SET_MAP => {
+                    let mid = match arg {
+                        0 => MapId::Turku,
+                        1 => MapId::Aland,
+                        2 => MapId::HelsinkiPorvoo,
+                        3 => MapId::Kvarken,
+                        _ => MapId::Random(self.rseed),
+                    };
+                    self.set_selected_map(mid, true);
+                    self.audio.play(Sfx::Click);
+                    self.log_state();
+                }
+                ACT_MAP_RESEED => {
+                    self.reseed_random_map();
+                    self.audio.play(Sfx::Click);
+                    self.log_state();
+                }
+                ACT_RESUME => {
+                    if self.screen == Screen::Title {
+                        self.resume_save();
+                    }
+                }
+                ACT_DISCARD_SAVE => {
+                    self.clear_save();
+                    self.audio.play(Sfx::Click);
+                    self.pending_announce = Some("Saved game discarded".into());
+                    self.log_state();
+                }
+                ACT_TOGGLE_STANDINGS => {
+                    if self.screen == Screen::Game {
+                        self.toggle_standings();
+                    }
+                }
+                ACT_MARKET => {
+                    if self.screen == Screen::Game && self.gs.phase == Phase::Conquer {
+                        self.conquer_market_open = arg != 0;
+                        self.audio.play(Sfx::Click);
+                    }
+                }
+                ACT_BUY_MISSING => {
+                    if self.screen == Screen::Game && self.gs.phase == Phase::Conquer {
+                        self.buy_missing_for_unit();
+                    }
+                }
+                ACT_ZOOM => {
+                    if self.screen == Screen::Game {
+                        let layout = self.current_layout();
+                        let mc = layout.map_rect.center();
+                        match arg {
+                            0 => self.reset_view(),
+                            d if d > 0 => self.zoom_around(mc, self.view.zoom * 1.25, layout.map_rect),
+                            _ => self.zoom_around(mc, self.view.zoom / 1.25, layout.map_rect),
+                        }
+                    }
                 }
                 ACT_MUTE => self.toggle_mute(),
                 ACT_HELP => {
                     self.help_open = true;
+                    self.help_page = 0;
                     self.audio.play(Sfx::Click);
-                    self.pending_announce = Some("Rules and controls opened".into());
+                    self.pending_announce = Some("Rules and controls opened. How you lose: You are defeated if you lose your last island, or if a rival has more wealth than you when round 12 ends.".into());
                     self.log_state();
+                }
+                ACT_HELP_PAGE => {
+                    self.help_page = if arg > 0 { 1 } else { 0 };
+                    self.audio.play(Sfx::Click);
                 }
                 ACT_CLOSE_HELP => {
                     self.help_open = false;
@@ -1025,6 +1794,8 @@ impl App {
                             if done.res.conquered {
                                 self.selected = Some(done.res.to);
                             }
+                            let layout = self.current_layout();
+                            self.log_snapshot(&layout);
                         }
                     }
                 }
@@ -1037,6 +1808,8 @@ impl App {
                 ACT_TO_TITLE => {
                     self.screen = Screen::Title;
                     self.help_open = false;
+                    self.standings_open = false;
+                    self.conquer_market_open = false;
                     self.battle = None;
                     self.ai_step = None;
                     self.pending_announce = Some("Saaristo title screen".into());
@@ -1047,6 +1820,57 @@ impl App {
         }
     }
 
+    fn move_cursor_spatial(&mut self, dx: f32, dy: f32) {
+        let n = self.gs.map.len();
+        if n == 0 {
+            return;
+        }
+        let default_start = self.gs.map.starts[0].0.min(n - 1);
+        let cur = self.cursor.or(self.selected).unwrap_or(default_start).min(n - 1);
+        let u0 = self.gs.map.islands[cur].u;
+        let v0 = self.gs.map.islands[cur].v;
+        let dir = vec2(dx, dy).normalize_or_zero();
+
+        let mut best_cone: Option<(usize, f32)> = None;
+        let mut best_half: Option<(usize, f32)> = None;
+        for (j, isl) in self.gs.map.islands.iter().enumerate() {
+            if j == cur {
+                continue;
+            }
+            let delta = vec2(isl.u - u0, isl.v - v0);
+            let along = delta.dot(dir);
+            if along <= 0.01 {
+                continue;
+            }
+            let perp = (delta.x * dir.y - delta.y * dir.x).abs();
+            let score = along + perp * 2.2;
+            if along >= perp * 0.55 && best_cone.is_none_or(|(_, bs)| score < bs) {
+                best_cone = Some((j, score));
+            }
+            if best_half.is_none_or(|(_, bs)| score < bs) {
+                best_half = Some((j, score));
+            }
+        }
+
+        let next = if let Some((j, _)) = best_cone.or(best_half) {
+            j
+        } else {
+            // Wrap around to the opposite side along `-dir`
+            (0..n)
+                .filter(|&j| j != cur)
+                .min_by(|&a, &b| {
+                    let da = vec2(self.gs.map.islands[a].u - u0, self.gs.map.islands[a].v - v0);
+                    let db = vec2(self.gs.map.islands[b].u - u0, self.gs.map.islands[b].v - v0);
+                    let sa = da.dot(dir) + (da.x * dir.y - da.y * dir.x).abs() * 1.5;
+                    let sb = db.dot(dir) + (db.x * dir.y - db.y * dir.x).abs() * 1.5;
+                    sa.partial_cmp(&sb).unwrap()
+                })
+                .unwrap_or(cur)
+        };
+        self.cursor = Some(next);
+        self.ensure_island_visible(next);
+    }
+
     fn handle_keyboard(&mut self) {
         if is_key_pressed(KeyCode::M) {
             self.toggle_mute();
@@ -1054,12 +1878,20 @@ impl App {
         }
         if is_key_pressed(KeyCode::H) {
             self.help_open = !self.help_open;
+            self.help_page = 0;
             self.audio.play(Sfx::Click);
             self.log_state();
             return;
         }
         if self.help_open {
-            if is_key_pressed(KeyCode::Escape) || is_key_pressed(KeyCode::Enter) || is_key_pressed(KeyCode::Space) {
+            if is_key_pressed(KeyCode::Right) || is_key_pressed(KeyCode::PageDown) {
+                self.help_page = (self.help_page + 1).min(1);
+            } else if is_key_pressed(KeyCode::Left) || is_key_pressed(KeyCode::PageUp) {
+                self.help_page = self.help_page.saturating_sub(1);
+            } else if is_key_pressed(KeyCode::Escape)
+                || is_key_pressed(KeyCode::Enter)
+                || is_key_pressed(KeyCode::Space)
+            {
                 self.help_open = false;
                 self.audio.play(Sfx::Click);
                 self.log_state();
@@ -1073,12 +1905,15 @@ impl App {
                     self.start_match();
                 } else if is_key_pressed(KeyCode::Key1) {
                     self.ai_count = 1;
+                    self.persist_settings();
                     self.log_state();
                 } else if is_key_pressed(KeyCode::Key2) {
                     self.ai_count = 2;
+                    self.persist_settings();
                     self.log_state();
                 } else if is_key_pressed(KeyCode::Key3) {
                     self.ai_count = 3;
+                    self.persist_settings();
                     self.log_state();
                 }
             }
@@ -1091,7 +1926,25 @@ impl App {
                 }
             }
             Screen::Game => {
-                // Space skips dice animation or fast-forwards AI turn.
+                if is_key_pressed(KeyCode::S) {
+                    self.toggle_standings();
+                    return;
+                }
+                if is_key_pressed(KeyCode::Equal) || is_key_pressed(KeyCode::KpAdd) {
+                    let layout = self.current_layout();
+                    self.zoom_around(layout.map_rect.center(), self.view.zoom * 1.25, layout.map_rect);
+                    return;
+                }
+                if is_key_pressed(KeyCode::Minus) || is_key_pressed(KeyCode::KpSubtract) {
+                    let layout = self.current_layout();
+                    self.zoom_around(layout.map_rect.center(), self.view.zoom / 1.25, layout.map_rect);
+                    return;
+                }
+                if is_key_pressed(KeyCode::Key0) || is_key_pressed(KeyCode::Kp0) {
+                    self.reset_view();
+                    return;
+                }
+
                 if is_key_pressed(KeyCode::Space) {
                     if let Some(b) = &mut self.battle {
                         if b.roll_t > 0.0 {
@@ -1106,13 +1959,22 @@ impl App {
                 }
 
                 if is_key_pressed(KeyCode::Escape) {
-                    if let Some(b) = self.battle.take() {
+                    if self.standings_open {
+                        self.toggle_standings();
+                    } else if self.conquer_market_open {
+                        self.conquer_market_open = false;
+                        self.audio.play(Sfx::Click);
+                    } else if let Some(b) = self.battle.take() {
                         if b.res.conquered {
                             self.selected = Some(b.res.to);
                         }
+                        let layout = self.current_layout();
+                        self.log_snapshot(&layout);
                     } else {
                         self.selected = None;
                         self.cursor = None;
+                        let layout = self.current_layout();
+                        self.log_snapshot(&layout);
                     }
                     return;
                 }
@@ -1121,7 +1983,12 @@ impl App {
                     return;
                 }
 
-                // Next phase shortcuts: N, or 1/2/3 to jump forward to Trade/Conquer/EndTurn.
+                if is_key_pressed(KeyCode::T) && self.gs.phase == Phase::Conquer {
+                    self.conquer_market_open = !self.conquer_market_open;
+                    self.audio.play(Sfx::Click);
+                    return;
+                }
+
                 if is_key_pressed(KeyCode::N)
                     || (is_key_pressed(KeyCode::Key2) && self.gs.phase == Phase::Produce)
                     || (is_key_pressed(KeyCode::Key3) && self.gs.phase == Phase::Trade)
@@ -1139,24 +2006,14 @@ impl App {
                     return;
                 }
 
-                // Arrow keys move island cursor across the 4x4 archipelago grid.
-                let mut step: Option<(i32, i32)> = None;
                 if is_key_pressed(KeyCode::Right) {
-                    step = Some((1, 0));
+                    self.move_cursor_spatial(1.0, 0.0);
                 } else if is_key_pressed(KeyCode::Left) {
-                    step = Some((-1, 0));
+                    self.move_cursor_spatial(-1.0, 0.0);
                 } else if is_key_pressed(KeyCode::Down) {
-                    step = Some((0, 1));
+                    self.move_cursor_spatial(0.0, 1.0);
                 } else if is_key_pressed(KeyCode::Up) {
-                    step = Some((0, -1));
-                }
-                if let Some((dx, dy)) = step {
-                    let cur = self.cursor.or(self.selected).unwrap_or(8);
-                    let col = (cur % 4) as i32;
-                    let row = (cur / 4) as i32;
-                    let ncol = (col + dx).rem_euclid(4);
-                    let nrow = (row + dy).rem_euclid(4);
-                    self.cursor = Some((nrow * 4 + ncol) as usize);
+                    self.move_cursor_spatial(0.0, -1.0);
                 }
 
                 if is_key_pressed(KeyCode::Enter) {
@@ -1170,16 +2027,43 @@ impl App {
                                 });
                             } else if res.conquered {
                                 self.selected = Some(res.to);
+                                let layout = self.current_layout();
+                                self.log_snapshot(&layout);
                             }
                             return;
                         }
                     }
-                    let target = self.cursor.or(self.selected).unwrap_or(8);
+                    let default_start = self.gs.map.starts[0].0.min(self.gs.map.len() - 1);
+                    let target = self
+                        .cursor
+                        .or(self.selected)
+                        .unwrap_or(default_start)
+                        .min(self.gs.map.len() - 1);
                     self.cursor = Some(target);
                     self.on_island_tap(target);
                 }
             }
         }
+    }
+
+    fn is_empty_water(&self, layout: &Layout, p: Vec2) -> bool {
+        if !layout.map_rect.contains(p) {
+            return false;
+        }
+        if self.view.zoom > 1.05 {
+            let zr = Rect::new(layout.map_rect.x + 8.0, layout.map_rect.y + 8.0, 44.0, 44.0);
+            if zr.contains(p) {
+                return false;
+            }
+        }
+        if let Some(sr) = self.standings_sheet_rect {
+            if sr.contains(p) {
+                return false;
+            }
+        }
+        layout
+            .hit_test_island(&self.gs.map, &self.game_geom, self.view, p)
+            .is_none()
     }
 
     fn update_pointer(&mut self) {
@@ -1188,26 +2072,65 @@ impl App {
         macroquad::input::utils::repeat_all_miniquad_input(&mut col, self.input_sub);
         if !col.touches.is_empty() {
             self.touch_mode = true;
-        } else if col.mouse && self.ui_touch.is_none() {
+        } else if col.mouse && self.active_touches.is_empty() && self.ui_touch.is_none() {
             self.touch_mode = false;
+        }
+
+        let can_map_gesture =
+            self.screen == Screen::Game && !self.help_open && !self.standings_open;
+        let layout = self.current_layout();
+
+        // Mouse wheel zoom over map (§9.3)
+        let (_wx, wy) = mouse_wheel();
+        if can_map_gesture && wy.abs() > 0.001 {
+            let (mx, my) = mouse_position();
+            let mp = vec2(mx, my);
+            if layout.map_rect.contains(mp) {
+                let factor = if wy > 0.0 { 1.18 } else { 1.0 / 1.18 };
+                self.zoom_around(mp, self.view.zoom * factor, layout.map_rect);
+            }
         }
 
         if !self.touch_mode {
             self.ui_touch = None;
+            self.active_touches.clear();
             let (mx, my) = mouse_position();
+            let mp = vec2(mx, my);
             let pressed = is_mouse_button_pressed(MouseButton::Left);
+            let down = is_mouse_button_down(MouseButton::Left);
             let released = is_mouse_button_released(MouseButton::Left);
             if pressed {
-                self.press_at = Some(vec2(mx, my));
+                self.press_at = Some(mp);
+                self.panning_water = false;
                 self.audio.start();
             }
+            if down && can_map_gesture && self.view.zoom > 1.01 {
+                if let Some(start_p) = self.press_at {
+                    if !self.panning_water
+                        && self.is_empty_water(&layout, start_p)
+                        && start_p.distance(mp) >= 8.0
+                    {
+                        self.panning_water = true;
+                    }
+                    if self.panning_water {
+                        self.view.pan += mp - self.prev_mouse_pos;
+                        self.view.clamp_pan(layout.map_rect);
+                    }
+                }
+            }
+            self.prev_mouse_pos = mp;
+            let consumed = self.panning_water;
+            if released {
+                self.panning_water = false;
+            }
             self.ui.p = ui::Pointer {
-                pos: vec2(mx, my),
-                down: is_mouse_button_down(MouseButton::Left),
+                pos: mp,
+                down,
                 pressed,
                 released,
                 press_at: self.press_at,
-                consumed: false,
+                consumed,
+                release_consumed: consumed,
             };
             return;
         }
@@ -1220,24 +2143,83 @@ impl App {
         } else {
             vec2(-1000.0, -1000.0)
         };
+
         for (phase, id, x, y) in col.touches {
             let p = vec2(x, y) / dpi;
             match phase {
                 Ph::Started => {
-                    if self.ui_touch.is_none() {
+                    if let Some(slot) = self.active_touches.iter_mut().find(|t| t.0 == id) {
+                        slot.1 = p;
+                    } else {
+                        self.active_touches.push((id, p));
+                    }
+                    if self.active_touches.len() >= 2 {
+                        let t0 = self.active_touches[0].1;
+                        let t1 = self.active_touches[1].1;
+                        self.pinch_prev = Some(((t0 + t1) * 0.5, t0.distance(t1)));
+                        self.pinch_cooldown = true;
+                        self.ui_touch = None;
+                        self.press_at = None;
+                        self.panning_water = false;
+                        pressed = false;
+                    } else if !self.pinch_cooldown && self.ui_touch.is_none() {
                         self.ui_touch = Some(id);
                         self.press_at = Some(p);
+                        self.panning_water = false;
                         pressed = true;
                         pos = p;
                         self.audio.start();
                     }
                 }
                 Ph::Moved => {
-                    if self.ui_touch == Some(id) {
+                    if let Some(slot) = self.active_touches.iter_mut().find(|t| t.0 == id) {
+                        slot.1 = p;
+                    }
+                    if self.active_touches.len() >= 2 {
+                        let t0 = self.active_touches[0].1;
+                        let t1 = self.active_touches[1].1;
+                        let mid = (t0 + t1) * 0.5;
+                        let dist = t0.distance(t1);
+                        if can_map_gesture {
+                            if let Some((pmid, pdist)) = self.pinch_prev {
+                                if layout.map_rect.contains(mid) || layout.map_rect.contains(pmid) {
+                                    self.view.pan += mid - pmid;
+                                    if pdist > 6.0 && dist > 6.0 {
+                                        let nz = (self.view.zoom * (dist / pdist)).clamp(1.0, 2.5);
+                                        self.zoom_around(mid, nz, layout.map_rect);
+                                    } else {
+                                        self.view.clamp_pan(layout.map_rect);
+                                    }
+                                }
+                            }
+                        }
+                        self.pinch_prev = Some((mid, dist));
+                    } else if self.ui_touch == Some(id) {
+                        if can_map_gesture && self.view.zoom > 1.01 {
+                            if let Some(start_p) = self.press_at {
+                                if !self.panning_water
+                                    && self.is_empty_water(&layout, start_p)
+                                    && start_p.distance(p) >= 8.0
+                                {
+                                    self.panning_water = true;
+                                }
+                                if self.panning_water {
+                                    self.view.pan += p - self.touch_pos;
+                                    self.view.clamp_pan(layout.map_rect);
+                                }
+                            }
+                        }
                         pos = p;
                     }
                 }
                 Ph::Ended | Ph::Cancelled => {
+                    self.active_touches.retain(|t| t.0 != id);
+                    if self.active_touches.len() < 2 {
+                        self.pinch_prev = None;
+                    }
+                    if self.active_touches.is_empty() {
+                        self.pinch_cooldown = false;
+                    }
                     if self.ui_touch == Some(id) {
                         self.ui_touch = None;
                         released = true;
@@ -1250,13 +2232,18 @@ impl App {
             }
         }
         self.touch_pos = pos;
+        let consumed = self.panning_water || self.pinch_cooldown;
+        if released {
+            self.panning_water = false;
+        }
         self.ui.p = ui::Pointer {
             pos,
             down: self.ui_touch.is_some(),
             pressed,
             released,
             press_at: self.press_at,
-            consumed: false,
+            consumed,
+            release_consumed: consumed,
         };
     }
 
@@ -1279,158 +2266,507 @@ impl App {
             ACT_SKIP_AI => "skip_ai".into(),
             ACT_PLAY_AGAIN => "play_again".into(),
             ACT_TO_TITLE => "to_title".into(),
+            ACT_SET_MAP => match arg {
+                0 => "map_turku".into(),
+                1 => "map_aland".into(),
+                2 => "map_helsinki".into(),
+                3 => "map_kvarken".into(),
+                _ => "map_random".into(),
+            },
+            ACT_RESUME => "resume".into(),
+            ACT_DISCARD_SAVE => "discard_save".into(),
+            ACT_TOGGLE_STANDINGS => "standings".into(),
+            ACT_MARKET => {
+                if arg == 0 {
+                    "market_close".into()
+                } else {
+                    "market".into()
+                }
+            }
+            ACT_BUY_MISSING => "buy_missing".into(),
+            ACT_ZOOM => "zoom_reset".into(),
+            ACT_MAP_RESEED => "map_reseed".into(),
+            ACT_HELP_PAGE => {
+                if arg > 0 {
+                    "help_next".into()
+                } else {
+                    "help_prev".into()
+                }
+            }
             _ => return None,
         };
         Some(id)
+    }
+
+    fn resume_button_label(&self) -> Option<String> {
+        let s = self.saved_game.as_ref()?;
+        let diff = s.difficulty().unwrap_or(self.difficulty);
+        Some(format!(
+            "Resume · Round {} · {} · {}",
+            s.round,
+            s.map.id.display(),
+            diff.name()
+        ))
+    }
+
+    fn draw_area_selector(&mut self, ix: f32, y_top: f32, iw: f32, preview_h: f32) -> f32 {
+        let gap = 6.0;
+        let bh = 44.0;
+        let bw3 = ((iw - gap * 2.0) / 3.0).floor();
+        let is_rand = matches!(self.selected_map, MapId::Random(_));
+
+        // Row 1: Turku · 16 | Åland · 18 | Helsinki–Porvoo · 14
+        let row1 = [
+            ("map_turku", MapId::Turku, "Turku · 16"),
+            ("map_aland", MapId::Aland, "Åland · 18"),
+            ("map_helsinki", MapId::HelsinkiPorvoo, "Helsinki · 14"),
+        ];
+        for (i, (id, mid, lbl)) in row1.into_iter().enumerate() {
+            let r = Rect::new(ix + i as f32 * (bw3 + gap), y_top, bw3, bh);
+            let full_lbl = if id == "map_helsinki" && bw3 >= 140.0 {
+                "Helsinki–Porvoo · 14"
+            } else {
+                lbl
+            };
+            if self.ui.button_toggle(id, r, full_lbl, self.selected_map == mid) {
+                self.set_selected_map(mid, true);
+                self.audio.play(Sfx::Click);
+                self.log_state();
+            }
+        }
+
+        // Row 2: Kvarken · 20 | Random #seed | (New layout when Random selected)
+        let y2 = y_top + bh + gap;
+        let rand_lbl = format!("Random #{}", self.rseed);
+        if is_rand {
+            let r_kv = Rect::new(ix, y2, bw3, bh);
+            let r_rd = Rect::new(ix + bw3 + gap, y2, bw3, bh);
+            let r_re = Rect::new(ix + 2.0 * (bw3 + gap), y2, iw - 2.0 * (bw3 + gap), bh);
+            if self
+                .ui
+                .button_toggle("map_kvarken", r_kv, "Kvarken · 20", false)
+            {
+                self.set_selected_map(MapId::Kvarken, true);
+                self.audio.play(Sfx::Click);
+                self.log_state();
+            }
+            if self.ui.button_toggle("map_random", r_rd, &rand_lbl, true) {
+                self.audio.play(Sfx::Click);
+            }
+            if self.ui.button("map_reseed", r_re, "New layout", true) {
+                self.reseed_random_map();
+                self.audio.play(Sfx::Click);
+                self.log_state();
+            }
+        } else {
+            let bw2 = ((iw - gap) * 0.5).floor();
+            let r_kv = Rect::new(ix, y2, bw2, bh);
+            let r_rd = Rect::new(ix + bw2 + gap, y2, iw - bw2 - gap, bh);
+            if self.ui.button_toggle(
+                "map_kvarken",
+                r_kv,
+                "Kvarken · 20",
+                self.selected_map == MapId::Kvarken,
+            ) {
+                self.set_selected_map(MapId::Kvarken, true);
+                self.audio.play(Sfx::Click);
+                self.log_state();
+            }
+            if self.ui.button_toggle("map_random", r_rd, &rand_lbl, false) {
+                let rseed = self.rseed;
+                self.set_selected_map(MapId::Random(rseed), true);
+                self.audio.play(Sfx::Click);
+                self.log_state();
+            }
+        }
+
+        let py = y2 + bh + 8.0;
+        let prev_r = Rect::new(ix, py, iw, preview_h);
+        draw_map_preview(&self.setup_geom, &self.setup_map, prev_r, &self.ui.theme);
+
+        let cap_y = prev_r.bottom() + 12.0;
+        let cap = format!(
+            "{} · {} · win with {}",
+            self.setup_map.id.display(),
+            plural(self.setup_map.len() as i32, "island"),
+            self.setup_map.domination_target()
+        );
+        self.ui.text_fit(
+            &cap,
+            ix + iw * 0.5,
+            cap_y,
+            if self.is_desktop_wide() { 16.0 } else { 14.0 },
+            iw,
+            self.ui.theme.ink_dim,
+            Align::Center,
+        );
+        cap_y + 12.0
     }
 
     fn draw_title(&mut self) {
         let sw = screen_width();
         let sh = screen_height();
         let layout = Layout::full_bleed(sw, sh);
-        let st = MapDrawState {
-            gs: &self.gs,
-            selected: None,
-            cursor: None,
-            focused_island: None,
-            popups: &[],
-            highlight: None,
-            time: self.time,
-        };
-        draw_map(&mut self.ui, &layout, &st);
-        // Clear map island targets so only title controls are active on Title screen.
+        {
+            let st = MapDrawState {
+                gs: &self.setup_preview_gs,
+                geom: &self.setup_geom,
+                view: MapView::default(),
+                zoom_bucket: 2,
+                selected: None,
+                cursor: None,
+                focused_island: None,
+                battle_pair: None,
+                popups: &[],
+                highlight: None,
+                time: self.time,
+                waves_frozen: self.waves_frozen(),
+                backdrop_only: true,
+            };
+            draw_map(&mut self.ui, &mut self.bg_cache, &layout, &st);
+        }
         self.ui.buttons.clear();
 
-        // Dim backdrop softly so the card stands out crisply in both light and dark modes.
         let veil = if self.ui.theme.dark {
-            Color::new(0.02, 0.05, 0.10, 0.54)
+            Color::new(0.02, 0.05, 0.10, 0.28)
         } else {
-            Color::new(0.06, 0.16, 0.28, 0.26)
+            Color::new(0.06, 0.16, 0.28, 0.14)
         };
         draw_rectangle(0.0, 0.0, sw, sh, veil);
 
-        let short = sh < 460.0;
+        let landscape_short = sw >= 700.0 && sh < 500.0;
+        let two_col = landscape_short || (sw >= 1100.0 && sh >= 700.0);
         let desk = self.is_desktop_wide();
-        let cw = if short {
-            (sw - 32.0).min(520.0)
-        } else if desk {
-            (sw - 28.0).min(468.0)
-        } else {
-            (sw - 28.0).min(410.0)
-        };
+        let has_save = self.saved_game.is_some();
         let has_best = self.best.wins > 0;
-        let ch: f32 = (if short {
-            if has_best { 306.0f32 } else { 286.0f32 }
-        } else if desk {
-            if has_best { 426.0f32 } else { 394.0f32 }
-        } else if has_best {
-            390.0f32
-        } else {
-            362.0f32
-        })
-        .min(sh - 34.0);
-        let cx = ((sw - cw) * 0.5).round();
-        let cy = ((sh - ch) * 0.5 - if short { 4.0 } else { 8.0 }).max(8.0).round();
-        let card = Rect::new(cx, cy, cw, ch);
-        self.ui.panel(card);
 
-        let pad = if short { 16.0 } else if desk { 22.0 } else { 20.0 };
-        let ix = card.x + pad;
-        let iw = card.w - pad * 2.0;
-        let mut y = card.y + if short { 24.0 } else if desk { 34.0 } else { 32.0 };
+        if two_col {
+            let cw = if landscape_short {
+                (sw * 0.94).round().min(sw - 16.0)
+            } else {
+                760.0f32.min(sw - 32.0)
+            };
+            let ch = if landscape_short {
+                (sh - 16.0).min(376.0)
+            } else if has_save {
+                474.0
+            } else {
+                436.0
+            };
+            let card = Rect::new(
+                ((sw - cw) * 0.5).round(),
+                ((sh - ch) * 0.5).max(6.0).round(),
+                cw,
+                ch,
+            );
+            self.ui.panel(card);
 
-        // Title + PREVIEW pill
-        let title_sz = if short { 26.0 } else { 32.0 };
-        let pill_sz = if desk { 16.0 } else { 11.5 };
-        let tw = self.ui.text_size("SAARISTO", title_sz).x;
-        let pw = self.ui.text_size("PREVIEW", pill_sz).x + pill_sz * 1.3;
-        let total_tw = tw + 10.0 + pw;
-        let tx = card.x + (card.w - total_tw) * 0.5;
-        self.ui.text("SAARISTO", tx, y, title_sz, self.ui.theme.ink, Align::Left);
-        self.ui.pill("PREVIEW", tx + tw + 10.0, y, pill_sz, Align::Left);
-        y += if short { 22.0 } else if desk { 30.0 } else { 28.0 };
+            let pad = if landscape_short { 12.0 } else { 20.0 };
+            let ix = card.x + pad;
+            let iw = card.w - pad * 2.0;
+            let top_cy = card.y + if landscape_short { 20.0 } else { 28.0 };
 
-        self.ui.text_fit(
-            "Risk meets M.U.L.E. in the Finnish archipelago",
-            card.x + card.w * 0.5,
-            y,
-            if short { 13.5 } else if desk { 18.0 } else { 15.0 },
-            iw,
-            self.ui.theme.ink_dim,
-            Align::Center,
-        );
-        y += if short { 22.0 } else if desk { 32.0 } else { 30.0 };
+            // Wordmark + Preview + v0.2.0
+            let title_sz = if landscape_short { 24.0 } else { 32.0 };
+            self.ui
+                .text("Saaristo", ix, top_cy, title_sz, self.ui.theme.ink, Align::Left);
+            let tw = self.ui.text_size("Saaristo", title_sz).x;
+            let pill_r = self
+                .ui
+                .pill("Preview", ix + tw + 10.0, top_cy, 14.0, Align::Left);
+            self.ui.text(
+                &format!("v{VERSION}"),
+                pill_r.right() + 10.0,
+                top_cy,
+                if desk { 16.0 } else { 14.0 },
+                self.ui.theme.ink_dim,
+                Align::Left,
+            );
 
-        // Opponents selector (1 AI / 2 AI / 3 AI) — all >= 44 px tall!
-        let lbl_sz = if desk { 18.0 } else { 13.5 };
-        let lbl_step = if desk { 16.0 } else { 12.0 };
-        self.ui.text("Opponents", ix, y, lbl_sz, self.ui.theme.ink_dim, Align::Left);
-        y += lbl_step;
-        let gap = 8.0;
-        let bw3 = ((iw - gap * 2.0) / 3.0).floor();
-        let bh = 44.0;
-        for (i, cnt) in [1usize, 2, 3].into_iter().enumerate() {
-            let r = Rect::new(ix + i as f32 * (bw3 + gap), y, bw3, bh);
-            let label = format!("{cnt} AI");
-            if self.ui.button_toggle(&format!("ais_{cnt}"), r, &label, self.ai_count == cnt) {
-                self.ai_count = cnt;
-                self.audio.play(Sfx::Click);
-                self.log_state();
+            if has_best {
+                let rec = self.best_record_line();
+                self.ui.text_fit(
+                    &rec,
+                    ix + iw,
+                    top_cy,
+                    if desk { 16.0 } else { 14.0 },
+                    iw * 0.48,
+                    self.ui.theme.gold,
+                    Align::Right,
+                );
             }
-        }
-        y += bh + if short { 10.0 } else if desk { 18.0 } else { 16.0 };
 
-        // Difficulty selector (Easy / Normal) — >= 44 px tall!
-        self.ui.text("AI Difficulty", ix, y, lbl_sz, self.ui.theme.ink_dim, Align::Left);
-        y += lbl_step;
-        let bw2 = ((iw - gap) * 0.5).floor();
-        let diffs = [
-            (0, AiDifficulty::Easy, "Easy"),
-            (1, AiDifficulty::Normal, "Normal"),
-        ];
-        for (i, (arg, d, label)) in diffs.into_iter().enumerate() {
-            let r = Rect::new(ix + i as f32 * (bw2 + gap), y, bw2, bh);
-            if self.ui.button_toggle(&format!("diff_{arg}"), r, label, self.difficulty == d) {
-                self.difficulty = d;
-                self.audio.play(Sfx::Click);
-                self.log_state();
+            let col_gap = if landscape_short { 14.0 } else { 22.0 };
+            let left_w = ((iw - col_gap) * 0.48).floor();
+            let right_x = ix + left_w + col_gap;
+            let right_w = iw - left_w - col_gap;
+            let body_top = card.y + if landscape_short { 40.0 } else { 58.0 };
+
+            let prev_h = if landscape_short {
+                (card.bottom() - body_top - 134.0).clamp(108.0, 145.0)
+            } else {
+                200.0
+            };
+            self.draw_area_selector(ix, body_top, left_w, prev_h);
+
+            // Right column: Resume, Rivals, Difficulty, Start + Rules + Mute
+            let mut ry = body_top;
+            let bh = 44.0;
+            let gap = 6.0;
+            let step_gap = if landscape_short { 8.0 } else { 14.0 };
+
+            if let Some(res_lbl) = self.resume_button_label() {
+                let disc_w = 82.0;
+                let res_r = Rect::new(right_x, ry, right_w - disc_w - gap, bh);
+                let disc_r = Rect::new(res_r.right() + gap, ry, disc_w, bh);
+                if self.ui.button_primary("resume", res_r, &res_lbl, true) {
+                    self.resume_save();
+                }
+                if self.ui.button("discard_save", disc_r, "Discard", true) {
+                    self.clear_save();
+                    self.audio.play(Sfx::Click);
+                    self.log_state();
+                }
+                ry += bh + step_gap;
             }
-        }
-        y += bh + if short { 12.0 } else { 18.0 };
 
-        // Start Match + Rules + Sound row(s)
-        if short {
+            if !landscape_short {
+                self.ui.text(
+                    "Rivals",
+                    right_x,
+                    ry + 7.0,
+                    16.0,
+                    self.ui.theme.ink_dim,
+                    Align::Left,
+                );
+                ry += 20.0;
+            }
+            let bw3 = ((right_w - gap * 2.0) / 3.0).floor();
+            for (i, cnt) in [1usize, 2, 3].into_iter().enumerate() {
+                let r = Rect::new(right_x + i as f32 * (bw3 + gap), ry, bw3, bh);
+                if self.ui.button_toggle(
+                    &format!("ais_{cnt}"),
+                    r,
+                    &format!("{cnt} AI"),
+                    self.ai_count == cnt,
+                ) {
+                    self.ai_count = cnt;
+                    self.persist_settings();
+                    self.audio.play(Sfx::Click);
+                    self.log_state();
+                }
+            }
+            ry += bh + step_gap;
+
+            if !landscape_short {
+                self.ui.text(
+                    "Difficulty",
+                    right_x,
+                    ry + 7.0,
+                    16.0,
+                    self.ui.theme.ink_dim,
+                    Align::Left,
+                );
+                ry += 20.0;
+            }
+            let bw4 = ((right_w - gap * 3.0) / 4.0).floor();
+            for (i, d) in AiDifficulty::ALL.into_iter().enumerate() {
+                let r = Rect::new(right_x + i as f32 * (bw4 + gap), ry, bw4, bh);
+                if self
+                    .ui
+                    .button_toggle(&format!("diff_{i}"), r, d.name(), self.difficulty == d)
+                {
+                    self.difficulty = d;
+                    self.persist_settings();
+                    self.audio.play(Sfx::Click);
+                    self.log_state();
+                }
+            }
+            ry += bh + 12.0;
+            self.ui.text_fit(
+                self.difficulty.description(),
+                right_x,
+                ry,
+                if desk { 16.0 } else { 14.0 },
+                right_w,
+                self.ui.theme.ink_dim,
+                Align::Left,
+            );
+            ry += if landscape_short { 14.0 } else { 20.0 };
+
+            let start_lbl = if self.saved_game.is_some() {
+                "New Match"
+            } else {
+                "Start Match"
+            };
             let mute_w = 46.0;
-            let help_w = 88.0;
-            let start_w = (iw - mute_w - help_w - gap * 2.0).max(120.0);
+            let help_w = if landscape_short { 96.0 } else { 126.0 };
+            let start_w = (right_w - mute_w - help_w - gap * 2.0).max(110.0);
+            let sr = Rect::new(right_x, ry, start_w, 46.0);
+            let hr = Rect::new(sr.right() + gap, ry, help_w, 46.0);
+            let mr = Rect::new(hr.right() + gap, ry, mute_w, 46.0);
+            let start_clicked = if self.saved_game.is_some() {
+                self.ui.button("start", sr, start_lbl, true)
+            } else {
+                self.ui.button_primary("start", sr, start_lbl, true)
+            };
+            if start_clicked {
+                self.start_match();
+            }
+            if self.ui.button("help", hr, "How to Play", true) {
+                self.help_open = true;
+                self.help_page = 0;
+                self.audio.play(Sfx::Click);
+                self.log_state();
+            }
+            let muted = self.audio.muted;
+            if self.ui.button_raw("mute", mr, true, muted, false) {
+                self.toggle_mute();
+            }
+            draw_speaker_icon(mr, self.ui.theme.ink, muted, self.ui.theme.red);
+        } else {
+            // Single-column card for portrait phones (360x780, 412x915) and tablets (820x1180)
+            let tablet = sw >= 620.0;
+            let cw = if tablet {
+                560.0f32.min(sw - 24.0)
+            } else {
+                sw - 12.0
+            };
+            let prev_h = if tablet { 180.0 } else { 110.0 };
+            let mut ch: f32 = if tablet { 596.0 } else { 526.0 };
+            if has_save {
+                ch += 52.0;
+            }
+            if has_best {
+                ch += 22.0;
+            }
+            ch = ch.min(sh - 12.0);
+            let card = Rect::new(
+                ((sw - cw) * 0.5).round(),
+                ((sh - ch) * 0.5).max(6.0).round(),
+                cw,
+                ch,
+            );
+            self.ui.panel(card);
+
+            let pad = if tablet { 18.0 } else { 10.0 };
+            let ix = card.x + pad;
+            let iw = card.w - pad * 2.0;
+            let mut y = card.y + if tablet { 26.0 } else { 22.0 };
+            let gap = 6.0;
+            let bh = 44.0;
+
+            let title_sz = if tablet { 32.0 } else { 24.0 };
+            self.ui
+                .text("Saaristo", ix, y, title_sz, self.ui.theme.ink, Align::Left);
+            let tw = self.ui.text_size("Saaristo", title_sz).x;
+            self.ui
+                .pill("Preview", ix + tw + 8.0, y, 14.0, Align::Left);
+            self.ui.text(
+                &format!("v{VERSION}"),
+                ix + iw,
+                y,
+                if tablet { 16.0 } else { 14.0 },
+                self.ui.theme.ink_dim,
+                Align::Right,
+            );
+            y += if tablet { 24.0 } else { 20.0 };
+
+            if let Some(res_lbl) = self.resume_button_label() {
+                let disc_w = 80.0;
+                let res_r = Rect::new(ix, y, iw - disc_w - gap, bh);
+                let disc_r = Rect::new(res_r.right() + gap, y, disc_w, bh);
+                if self.ui.button_primary("resume", res_r, &res_lbl, true) {
+                    self.resume_save();
+                }
+                if self.ui.button("discard_save", disc_r, "Discard", true) {
+                    self.clear_save();
+                    self.audio.play(Sfx::Click);
+                    self.log_state();
+                }
+                y += bh + 8.0;
+            }
+
+            y = self.draw_area_selector(ix, y, iw, prev_h);
+            y += if tablet { 8.0 } else { 4.0 };
+
+            let lbl_sz = if tablet { 16.0 } else { 14.0 };
+            self.ui
+                .text("Rivals", ix, y + 6.0, lbl_sz, self.ui.theme.ink_dim, Align::Left);
+            y += 18.0;
+            let bw3 = ((iw - gap * 2.0) / 3.0).floor();
+            for (i, cnt) in [1usize, 2, 3].into_iter().enumerate() {
+                let r = Rect::new(ix + i as f32 * (bw3 + gap), y, bw3, bh);
+                if self.ui.button_toggle(
+                    &format!("ais_{cnt}"),
+                    r,
+                    &format!("{cnt} AI"),
+                    self.ai_count == cnt,
+                ) {
+                    self.ai_count = cnt;
+                    self.persist_settings();
+                    self.audio.play(Sfx::Click);
+                    self.log_state();
+                }
+            }
+            y += bh + if tablet { 10.0 } else { 6.0 };
+
+            self.ui.text(
+                "Difficulty",
+                ix,
+                y + 6.0,
+                lbl_sz,
+                self.ui.theme.ink_dim,
+                Align::Left,
+            );
+            y += 18.0;
+            let bw4 = ((iw - gap * 3.0) / 4.0).floor();
+            for (i, d) in AiDifficulty::ALL.into_iter().enumerate() {
+                let r = Rect::new(ix + i as f32 * (bw4 + gap), y, bw4, bh);
+                if self
+                    .ui
+                    .button_toggle(&format!("diff_{i}"), r, d.name(), self.difficulty == d)
+                {
+                    self.difficulty = d;
+                    self.persist_settings();
+                    self.audio.play(Sfx::Click);
+                    self.log_state();
+                }
+            }
+            y += bh + 11.0;
+            self.ui.text_fit(
+                self.difficulty.description(),
+                ix,
+                y,
+                lbl_sz,
+                iw,
+                self.ui.theme.ink_dim,
+                Align::Left,
+            );
+            y += 15.0;
+
+            let start_lbl = if self.saved_game.is_some() {
+                "New Match"
+            } else {
+                "Start Match"
+            };
+            let mute_w = 46.0;
+            let help_w = if tablet { 136.0 } else { 108.0 };
+            let start_w = (iw - mute_w - help_w - gap * 2.0).max(110.0);
             let sr = Rect::new(ix, y, start_w, 46.0);
             let hr = Rect::new(sr.right() + gap, y, help_w, 46.0);
             let mr = Rect::new(hr.right() + gap, y, mute_w, 46.0);
-            if self.ui.button_primary("start", sr, "Start Match", true) {
+            let start_clicked = if self.saved_game.is_some() {
+                self.ui.button("start", sr, start_lbl, true)
+            } else {
+                self.ui.button_primary("start", sr, start_lbl, true)
+            };
+            if start_clicked {
                 self.start_match();
             }
-            if self.ui.button("help", hr, "Rules", true) {
-                self.help_open = true;
-                self.audio.play(Sfx::Click);
-                self.log_state();
-            }
-            let muted = self.audio.muted;
-            if self.ui.button_raw("mute", mr, true, muted, false) {
-                self.toggle_mute();
-            }
-            draw_speaker_icon(mr, self.ui.theme.ink, muted, self.ui.theme.red);
-            y += 56.0;
-        } else {
-            let sr = Rect::new(ix, y, iw, 48.0);
-            if self.ui.button_primary("start", sr, "Start Match", true) {
-                self.start_match();
-            }
-            y += 48.0 + 10.0;
-            let mute_w = 48.0;
-            let hr = Rect::new(ix, y, iw - mute_w - gap, 44.0);
-            let mr = Rect::new(hr.right() + gap, y, mute_w, 44.0);
             if self.ui.button("help", hr, "How to Play", true) {
                 self.help_open = true;
+                self.help_page = 0;
                 self.audio.play(Sfx::Click);
                 self.log_state();
             }
@@ -1439,68 +2775,120 @@ impl App {
                 self.toggle_mute();
             }
             draw_speaker_icon(mr, self.ui.theme.ink, muted, self.ui.theme.red);
-            y += 56.0;
+            y += 58.0;
+
+            if has_best {
+                let rec = self.best_record_line();
+                self.ui.text_fit(
+                    &rec,
+                    card.x + card.w * 0.5,
+                    y.min(card.bottom() - 12.0),
+                    lbl_sz,
+                    iw,
+                    self.ui.theme.gold,
+                    Align::Center,
+                );
+            }
         }
 
-        if has_best {
-            let rec = if self.best.best_rounds > 0 {
-                format!(
-                    "Best: {}m wealth · fastest dom R{} · {} wins",
-                    self.best.best_wealth, self.best.best_rounds, self.best.wins
-                )
-            } else {
-                format!(
-                    "Best: {}m wealth · {} wins",
-                    self.best.best_wealth, self.best.wins
-                )
-            };
-            self.ui.text_fit(
-                &rec,
-                card.x + card.w * 0.5,
-                y.min(card.bottom() - if desk { 16.0 } else { 12.0 }),
-                if desk { 16.0 } else { 12.5 },
-                iw,
-                self.ui.theme.gold,
-                Align::Center,
-            );
-        }
-
-        // Bottom-left version badge ("v0.1.0 · <sha>")
-        let ver_sz = if desk { 16.0 } else { 12.5 };
-        let ver_h = if desk { 24.0 } else { 20.0 };
+        // Bottom-left version badge ("v0.2.0 · <sha>") >= 14 px
+        let ver_sz = if desk { 16.0 } else { 14.0 };
+        let ver_h = if desk { 24.0 } else { 22.0 };
         let ver = format!("v{VERSION} · {GIT_SHA}");
         let vw = self.ui.text_size(&ver, ver_sz).x + 14.0;
-        let vx = 10.0;
-        let vy = sh - 24.0;
+        let vx = 8.0;
+        let vy = sh - 14.0;
         draw_rectangle(vx - 4.0, vy - ver_h * 0.5, vw, ver_h, self.ui.theme.panel);
-        self.ui.text(&ver, vx + 3.0, vy, ver_sz, self.ui.theme.ink_dim, Align::Left);
+        self.ui
+            .text(&ver, vx + 3.0, vy, ver_sz, self.ui.theme.ink_dim, Align::Left);
+    }
+
+    fn best_record_line(&self) -> String {
+        if self.best.best_rounds > 0 {
+            format!(
+                "Best: {} mk · fastest dom R{} · {}",
+                self.best.best_wealth,
+                self.best.best_rounds,
+                plural(self.best.wins as i32, "win")
+            )
+        } else {
+            format!(
+                "Best: {} mk · {}",
+                self.best.best_wealth,
+                plural(self.best.wins as i32, "win")
+            )
+        }
     }
 
     fn poll_map_tap(&mut self) {
-        if self.screen != Screen::Game || self.help_open || !self.ui.p.released || self.ui.p.consumed {
+        if self.screen != Screen::Game
+            || self.help_open
+            || !self.ui.p.released
+            || self.ui.p.consumed
+        {
             return;
         }
         let layout = self.current_layout();
-        if !layout.map_rect.contains(self.ui.p.pos) {
+        let Some(start_pos) = self.ui.p.press_at else {
+            return;
+        };
+        if start_pos.distance(self.ui.p.pos) >= 16.0 {
             return;
         }
-        let Some(start_pos) = self.ui.p.press_at else { return };
-        if !layout.map_rect.contains(start_pos) {
-            return;
-        }
-        let mut best: Option<(usize, f32)> = None;
-        for id in 0..ISLAND_COUNT {
-            let hr = layout.island_hit_rect(id);
-            if hr.contains(self.ui.p.pos) && hr.contains(start_pos) {
-                let d = layout.island_pos(id).distance(self.ui.p.pos);
-                if best.is_none_or(|(_, bd)| d < bd) {
-                    best = Some((id, d));
+
+        // Dismiss standings sheet when tapping outside it
+        if self.standings_open {
+            if let Some(sr) = self.standings_sheet_rect {
+                if !sr.contains(self.ui.p.pos) && layout.map_rect.contains(self.ui.p.pos) {
+                    self.ui.p.consumed = true;
+                    self.toggle_standings();
+                    return;
+                }
+                if sr.contains(self.ui.p.pos) {
+                    self.ui.p.consumed = true;
+                    return;
                 }
             }
         }
-        if let Some((id, _)) = best {
-            self.ui.p.consumed = true;
-            self.on_island_tap(id);
+
+        if !layout.map_rect.contains(self.ui.p.pos) || !layout.map_rect.contains(start_pos) {
+            return;
+        }
+
+        // Check Fit / zoom_reset button area before islands
+        if self.view.zoom > 1.05 {
+            let zr = Rect::new(layout.map_rect.x + 8.0, layout.map_rect.y + 8.0, 44.0, 44.0);
+            if zr.contains(self.ui.p.pos) {
+                return;
+            }
+        }
+
+        let end_hit =
+            layout.hit_test_island(&self.gs.map, &self.game_geom, self.view, self.ui.p.pos);
+        let start_hit =
+            layout.hit_test_island(&self.gs.map, &self.game_geom, self.view, start_pos);
+
+        if let (Some(id_end), Some(id_start)) = (end_hit, start_hit) {
+            if id_end == id_start {
+                self.ui.p.consumed = true;
+                self.on_island_tap(id_end);
+                return;
+            }
+        }
+
+        // Double-tap on empty water resets zoom (§9.4)
+        if end_hit.is_none() {
+            if let Some((prev_t, prev_p)) = self.last_water_tap {
+                if self.time - prev_t <= 0.35
+                    && prev_p.distance(self.ui.p.pos) <= 28.0
+                    && self.view.zoom > 1.01
+                {
+                    self.reset_view();
+                    self.last_water_tap = None;
+                    return;
+                }
+            }
+            self.last_water_tap = Some((self.time, self.ui.p.pos));
         }
     }
 
@@ -1511,26 +2899,219 @@ impl App {
             .as_deref()
             .and_then(|s| s.strip_prefix("island_"))
             .and_then(|n| n.parse::<usize>().ok());
+        let battle_pair = self.battle.as_ref().map(|b| (b.res.from, b.res.to));
 
-        // 1. Sea & archipelago map (strictly inside `layout.map_rect`)
+        // 1. Archipelago map
         {
             let st = MapDrawState {
                 gs: &self.gs,
+                geom: &self.game_geom,
+                view: self.view,
+                zoom_bucket: self.terrain_zoom_bucket,
                 selected: self.selected,
                 cursor: self.cursor,
                 focused_island,
+                battle_pair,
                 popups: &self.popups,
                 highlight: self.highlight.as_ref(),
                 time: self.time,
+                waves_frozen: self.waves_frozen(),
+                backdrop_only: false,
             };
-            draw_map(&mut self.ui, &layout, &st);
+            draw_map(&mut self.ui, &mut self.game_cache, &layout, &st);
         }
 
-        // 2. Top HUD bar (`layout.top_rect`)
+        // Fit / zoom_reset button at map top-left when zoomed in (§9.4)
+        if self.view.zoom > 1.05 {
+            let zr = Rect::new(layout.map_rect.x + 8.0, layout.map_rect.y + 8.0, 44.0, 44.0);
+            if self
+                .ui
+                .button_raw_labeled("zoom_reset", zr, true, false, false, "Fit")
+            {
+                self.reset_view();
+                self.audio.play(Sfx::Click);
+            }
+            draw_zoom_reset_icon(zr, self.ui.theme.ink);
+        }
+
+        // 2. Top HUD bar + Standings strip
         self.draw_top_bar(&layout);
 
-        // 3. Dock panel (`layout.dock_rect` — right side on landscape/desktop, bottom on portrait)
+        // 3. Dock panel
         self.draw_dock(&layout);
+
+        // 4. Optional Standings Sheet overlay (§7.3)
+        if self.standings_open {
+            self.draw_standings_sheet(&layout);
+        } else {
+            self.standings_sheet_rect = None;
+        }
+    }
+
+    fn draw_standings_strip(&mut self, r: Rect) {
+        let theme = self.ui.theme;
+        let open = self.standings_open;
+        if self
+            .ui
+            .button_raw_labeled("standings", r, true, open, false, "Standings")
+        {
+            self.toggle_standings();
+        }
+        let n = self.gs.players.len().max(1);
+        let gap = 4.0;
+        let cw = ((r.w - 8.0 - gap * (n as f32 - 1.0)) / n as f32).floor();
+        let ch = (r.h - 10.0).clamp(24.0, 32.0);
+        let cy = r.y + r.h * 0.5;
+        let compact = cw < 105.0;
+
+        for (i, p) in self.gs.players.iter().enumerate() {
+            let cx = r.x + 4.0 + i as f32 * (cw + gap);
+            let cr = Rect::new(cx, (cy - ch * 0.5).round(), cw, ch);
+            draw_rectangle(cr.x, cr.y, cr.w, cr.h, theme.panel_alt);
+            let pcol = theme.player_color(Some(p.id));
+            draw_rectangle(cr.x, cr.y, 4.0, cr.h, pcol);
+            let is_cur = self.gs.current == i;
+            draw_rectangle_lines(
+                cr.x,
+                cr.y,
+                cr.w,
+                cr.h,
+                if is_cur { 2.0 } else { 1.0 },
+                if is_cur { theme.accent } else { theme.border },
+            );
+
+            let isl = self.gs.owned_count(p.id);
+            let w = self.gs.wealth(p.id);
+            let txt = if p.eliminated {
+                format!("{} out", p.badge)
+            } else if compact {
+                format!("{} {isl}·{w}", p.badge)
+            } else {
+                format!("{} {isl} isl · {w} mk", p.badge)
+            };
+            self.ui.text_fit(
+                &txt,
+                cr.x + 8.0,
+                cy,
+                if self.is_desktop_wide() { 16.0 } else { 14.0 },
+                (cr.w - 11.0).max(24.0),
+                if p.eliminated { theme.ink_dim } else { theme.ink },
+                Align::Left,
+            );
+        }
+    }
+
+    fn draw_standings_sheet(&mut self, layout: &Layout) {
+        let theme = self.ui.theme;
+        let sw = screen_width();
+        let sh = screen_height();
+        let top_y = layout.top_rect.bottom();
+        let w = if sw >= 680.0 {
+            540.0f32.min(sw - 16.0)
+        } else {
+            sw
+        };
+        let x = ((sw - w) * 0.5).round();
+        let row_h = 54.0;
+        let want_h = 46.0 + self.gs.players.len() as f32 * (row_h + 6.0) + 12.0;
+        let h = want_h.min(sh * 0.60).round();
+        let sr = Rect::new(x, top_y, w, h);
+        self.standings_sheet_rect = Some(sr);
+
+        // Consume pointer presses inside the sheet so underlying islands don't register clicks
+        if self.ui.p.pressed && sr.contains(self.ui.p.pos) {
+            self.ui.p.consumed = true;
+        }
+        self.ui.panel(sr);
+
+        let ix = sr.x + 12.0;
+        let iw = sr.w - 24.0;
+        let dom = self.gs.domination_target();
+        let me = &self.gs.players[0];
+        let hdr = format!(
+            "Standings · Your stock: {} mk · T{} F{} W{} · Domination {}/{}",
+            me.marks,
+            me.goods[0],
+            me.goods[1],
+            me.goods[2],
+            self.gs.owned_count(0),
+            dom
+        );
+        self.ui.text_fit(
+            &hdr,
+            ix,
+            sr.y + 20.0,
+            if self.is_desktop_wide() { 16.0 } else { 14.0 },
+            iw,
+            theme.ink,
+            Align::Left,
+        );
+
+        let mut y = sr.y + 38.0;
+        for p in &self.gs.players {
+            if y + row_h > sr.bottom() - 4.0 {
+                break;
+            }
+            let rr = Rect::new(ix, y, iw, row_h);
+            self.ui.card(rr);
+            let pcol = theme.player_color(Some(p.id));
+            draw_rectangle(rr.x, rr.y, 5.0, rr.h, pcol);
+
+            let isl = self.gs.owned_count(p.id);
+            let units = self.gs.total_units(p.id);
+            let (m_val, g_val, i_val, tot_w) = self.gs.wealth_breakdown(p.id);
+
+            let top_l = if p.eliminated {
+                format!("[{}] {} · out", p.badge, p.name)
+            } else {
+                format!(
+                    "[{}] {} · {} · {}",
+                    p.badge,
+                    p.name,
+                    plural(isl as i32, "island"),
+                    plural(units, "unit")
+                )
+            };
+            self.ui.text_fit(
+                &top_l,
+                rr.x + 11.0,
+                rr.y + 16.0,
+                14.0,
+                rr.w * 0.62,
+                theme.ink,
+                Align::Left,
+            );
+
+            // Domination progress bar on top-right
+            let bar_w = 82.0f32.min(rr.w * 0.28);
+            let bar_x = rr.right() - bar_w - 8.0;
+            let bar_r = Rect::new(bar_x, rr.y + 8.0, bar_w, 15.0);
+            draw_rectangle(bar_r.x, bar_r.y, bar_r.w, bar_r.h, theme.btn_disabled);
+            let fill_w = (bar_r.w * (isl as f32 / dom.max(1) as f32)).clamp(0.0, bar_r.w);
+            draw_rectangle(bar_r.x, bar_r.y, fill_w, bar_r.h, pcol);
+            draw_rectangle_lines(bar_r.x, bar_r.y, bar_r.w, bar_r.h, 1.0, theme.border);
+            let prog_txt = format!("{isl}/{dom}");
+            self.ui.text(
+                &prog_txt,
+                bar_x - 6.0,
+                rr.y + 16.0,
+                14.0,
+                theme.ink_dim,
+                Align::Right,
+            );
+
+            let bot_l = format!("{m_val} mk + {g_val} goods + {i_val} isl = {tot_w} mk");
+            self.ui.text_fit(
+                &bot_l,
+                rr.x + 11.0,
+                rr.y + 38.0,
+                14.0,
+                rr.w - 18.0,
+                theme.ink_dim,
+                Align::Left,
+            );
+            y += row_h + 6.0;
+        }
     }
 
     fn draw_top_bar(&mut self, layout: &Layout) {
@@ -1540,11 +3121,12 @@ impl App {
         draw_line(tr.x, tr.bottom(), tr.right(), tr.bottom(), 1.5, theme.border);
 
         let btn_s = 44.0;
-        let mute_r = Rect::new(tr.right() - btn_s - 6.0, tr.y + 3.0, btn_s, btn_s);
-        let help_r = Rect::new(mute_r.x - btn_s - 6.0, tr.y + 3.0, btn_s, btn_s);
+        let mute_r = Rect::new(tr.right() - btn_s - 6.0, tr.y + 2.0, btn_s, btn_s);
+        let help_r = Rect::new(mute_r.x - btn_s - 6.0, tr.y + 2.0, btn_s, btn_s);
 
         if self.ui.button("help", help_r, "?", true) {
             self.help_open = !self.help_open;
+            self.help_page = 0;
             self.audio.play(Sfx::Click);
             self.log_state();
         }
@@ -1555,64 +3137,53 @@ impl App {
         draw_speaker_icon(mute_r, theme.ink, muted, theme.red);
 
         let cur = self.gs.current_player();
+        let me = &self.gs.players[0];
         let turn_str = if self.gs.current == 0 {
             format!(
-                "R{}/{} · {}",
+                "R{}/{} · {} · {} mk · T{} F{} W{}",
                 self.gs.round,
                 self.gs.max_rounds,
-                self.gs.phase.name().to_uppercase()
+                self.gs.phase.name(),
+                me.marks,
+                me.goods[0],
+                me.goods[1],
+                me.goods[2]
             )
         } else {
             format!(
-                "R{}/{} · [{}] {}'s Turn",
+                "R{}/{} · [{}] {}'s turn",
                 self.gs.round, self.gs.max_rounds, cur.badge, cur.name
             )
         };
         let turn_col = if self.gs.current == 0 {
-            theme.accent
+            theme.ink
         } else {
             theme.player_color(Some(cur.id))
         };
 
-        let me = &self.gs.players[0];
-        let my_isl = self.gs.owned_count(0);
-        let dom = GameState::domination_target();
-        let my_wealth = self.gs.wealth(0);
-
         if tr.w < 620.0 {
-            // Two-row portrait header: Row 1 = Round/Phase + [?] [Sound], Row 2 = Stockpile & Islands.
             let avail_w = (help_r.x - 14.0).max(80.0);
-            self.ui.text_fit(&turn_str, 10.0, tr.y + 24.0, 16.5, avail_w, turn_col, Align::Left);
-
-            let row2_y = tr.y + 60.0;
-            let res_line = format!(
-                "{}m  |  Tar {} · Fish {} · Timber {}  |  Isl {}/{}",
-                me.marks, me.goods[0], me.goods[1], me.goods[2], my_isl, dom
-            );
-            self.ui.text_fit(
-                &res_line,
-                10.0,
-                row2_y,
-                13.5,
-                tr.w - 20.0,
-                theme.ink,
-                Align::Left,
-            );
+            self.ui
+                .text_fit(&turn_str, 10.0, tr.y + 23.0, 16.0, avail_w, turn_col, Align::Left);
+            let strip_r = Rect::new(4.0, tr.y + 44.0, tr.w - 8.0, 44.0);
+            self.draw_standings_strip(strip_r);
         } else {
-            // Wide single-row header
             let desk = self.is_desktop_wide();
             let cy = tr.y + tr.h * 0.5;
-            let turn_sz = if desk { 20.0 } else { 17.0 };
-            self.ui.text(&turn_str, 14.0, cy, turn_sz, turn_col, Align::Left);
-
-            let res_x = if desk { 268.0 } else { 248.0f32.min(tr.w * 0.28) };
-            let avail_w = (help_r.x - res_x - 12.0).max(120.0);
-            let res_line = format!(
-                "Marks: {}m   Tar: {}   Fish: {}   Timber: {}   Islands: {}/{}   Wealth: {}m",
-                me.marks, me.goods[0], me.goods[1], me.goods[2], my_isl, dom, my_wealth
+            let status_w = (tr.w * 0.36).clamp(210.0, 380.0);
+            self.ui.text_fit(
+                &turn_str,
+                12.0,
+                cy,
+                if desk { 18.0 } else { 16.0 },
+                status_w,
+                turn_col,
+                Align::Left,
             );
-            let stats_sz = if desk { 18.0 } else { 14.5 };
-            self.ui.text_fit(&res_line, res_x, cy, stats_sz, avail_w, theme.ink, Align::Left);
+            let strip_x = 18.0 + status_w;
+            let strip_w = (help_r.x - strip_x - 8.0).max(160.0);
+            let strip_r = Rect::new(strip_x, (cy - 22.0).round(), strip_w, 44.0);
+            self.draw_standings_strip(strip_r);
         }
     }
 
@@ -1627,37 +3198,45 @@ impl App {
         }
 
         if self.gs.current != 0 || self.autoplay {
-            self.draw_dock_ai(dr);
+            self.last_battle_dice_rects.clear();
+            self.draw_dock_ai(dr, layout.side_dock);
             return;
         }
 
         if self.battle.is_some() {
-            self.draw_dock_battle(dr);
+            self.draw_dock_battle(dr, layout.side_dock);
             return;
         }
+        self.last_battle_dice_rects.clear();
 
         match self.gs.phase {
-            Phase::Produce => self.draw_dock_produce(dr),
+            Phase::Produce => self.draw_dock_produce(dr, layout.side_dock),
             Phase::Trade => self.draw_dock_trade(dr, layout.side_dock),
             Phase::Conquer => self.draw_dock_conquer(dr, layout.side_dock),
         }
     }
 
-    /// Compact live faction standings panel shown in tall side docks so desktop space is informative.
-    fn draw_standings_box(&self, ix: f32, top_y: f32, iw: f32, bottom_limit: f32) {
+    fn draw_standings_box(&self, ix: f32, top_y: f32, iw: f32, bottom_limit: f32) -> bool {
         let wide = iw >= 360.0;
-        let row_h = if wide { 32.0 } else { 26.0 };
-        let row_step = if wide { 37.0 } else { 30.0 };
-        let hdr_off = if wide { 26.0 } else { 22.0 };
+        let row_h = if wide { 34.0 } else { 28.0 };
+        let row_step = if wide { 38.0 } else { 32.0 };
+        let hdr_off = 26.0;
         let rows = self.gs.players.len() as f32;
         let needed = hdr_off + rows * row_step;
-        if bottom_limit - top_y < needed + 8.0 {
-            return;
+        if bottom_limit - top_y < needed + 4.0 {
+            return false;
         }
         let theme = self.ui.theme;
-        let hdr_sz = if wide { 18.0 } else { 12.5 };
-        let row_sz = if wide { 18.0 } else { 13.0 };
-        self.ui.text("ARCHIPELAGO STANDINGS", ix, top_y + 10.0, hdr_sz, theme.ink_dim, Align::Left);
+        let hdr_sz = if wide { 18.0 } else { 15.0 };
+        let row_sz = if wide { 18.0 } else { 15.0 };
+        self.ui.text(
+            "ARCHIPELAGO STANDINGS",
+            ix,
+            top_y + 11.0,
+            hdr_sz,
+            theme.ink_dim,
+            Align::Left,
+        );
         let mut order: Vec<u8> = self.gs.players.iter().map(|p| p.id).collect();
         order.sort_by_key(|&a| std::cmp::Reverse(self.gs.wealth(a)));
         let mut y = top_y + hdr_off;
@@ -1668,43 +3247,66 @@ impl App {
             draw_rectangle(rr.x, rr.y, 5.0, rr.h, theme.player_color(Some(pid)));
             let left = format!("[{}] {}", p.badge, p.name);
             let right = if p.eliminated {
-                "Eliminated".to_string()
+                "out".to_string()
             } else {
                 format!(
-                    "{} isl · {}u · {}m",
+                    "{} isl · {}u · {} mk",
                     self.gs.owned_count(pid),
                     self.gs.total_units(pid),
                     self.gs.wealth(pid)
                 )
             };
-            self.ui.text(&left, rr.x + 12.0, rr.y + rr.h * 0.5, row_sz, theme.ink, Align::Left);
+            self.ui.text(
+                &left,
+                rr.x + 12.0,
+                rr.y + rr.h * 0.5,
+                row_sz,
+                theme.ink,
+                Align::Left,
+            );
             let lw = self.ui.text_size(&left, row_sz).x;
             self.ui.text_fit(
                 &right,
                 rr.right() - 10.0,
                 rr.y + rr.h * 0.5,
                 row_sz,
-                (rr.w - lw - 28.0).max(80.0),
+                (rr.w - lw - 26.0).max(80.0),
                 if p.eliminated { theme.ink_dim } else { theme.ink },
                 Align::Right,
             );
             y += row_step;
         }
+        true
     }
 
-    fn draw_dock_ai(&mut self, dr: Rect) {
+    fn inner_dock_span(&self, dr: Rect, side_dock: bool) -> (f32, f32) {
+        let desk = side_dock && self.is_desktop_wide() && dr.w >= 380.0;
+        let pad = if desk { 14.0 } else { 10.0 };
+        let iw = if side_dock {
+            dr.w - pad * 2.0
+        } else {
+            (dr.w - pad * 2.0).min(560.0)
+        };
+        let ix = (dr.x + (dr.w - iw) * 0.5).round();
+        (ix, iw)
+    }
+
+    fn draw_dock_ai(&mut self, dr: Rect, side_dock: bool) {
         let theme = self.ui.theme;
-        let desk = self.is_desktop_wide() && dr.w >= 380.0;
-        let pad = if desk { 14.0 } else { 12.0 };
-        let ix = dr.x + pad;
-        let iw = dr.w - pad * 2.0;
+        let desk = side_dock && self.is_desktop_wide() && dr.w >= 380.0;
+        let (ix, iw) = self.inner_dock_span(dr, side_dock);
 
         let cur = self.gs.current_player();
         let col = theme.player_color(Some(cur.id));
         self.ui.text_fit(
-            &format!("[{}] {} is playing ({})", cur.badge, cur.name, self.gs.phase.name()),
+            &format!(
+                "[{}] {} is playing ({})",
+                cur.badge,
+                cur.name,
+                self.gs.phase.name()
+            ),
             ix,
-            dr.y + 22.0,
+            dr.y + 20.0,
             if desk { 20.0 } else { 16.0 },
             iw,
             col,
@@ -1716,168 +3318,262 @@ impl App {
             .as_ref()
             .map(|s| s.status.as_str())
             .unwrap_or("Planning moves...");
-        self.ui.text_fit(status, ix, dr.y + 50.0, if desk { 18.0 } else { 14.0 }, iw, theme.ink, Align::Left);
+        self.ui.text_fit(
+            status,
+            ix,
+            dr.y + 44.0,
+            if desk { 18.0 } else { 15.0 },
+            iw,
+            theme.ink,
+            Align::Left,
+        );
 
-        let mut after_y = dr.y + 70.0;
+        let mut last_content_y = dr.y + 56.0;
         if let Some(b) = self.ai_step.as_ref().and_then(|s| s.last_battle.as_ref()) {
             let sum = format!(
-                "Battle: {} vs {} -> att -{}, def -{}",
-                ISLANDS[b.from].name, ISLANDS[b.to].name, b.att_loss, b.def_loss
+                "{} vs {}: att -{}, def -{}",
+                self.gs.map.islands[b.from].name,
+                self.gs.map.islands[b.to].name,
+                b.att_loss,
+                b.def_loss
             );
-            self.ui.text_fit(&sum, ix, dr.y + 76.0, if desk { 18.0 } else { 13.5 }, iw, theme.ink_dim, Align::Left);
-            after_y = dr.y + 98.0;
+            self.ui.text_fit(
+                &sum,
+                ix,
+                dr.y + 66.0,
+                if desk { 16.0 } else { 15.0 },
+                iw,
+                theme.ink_dim,
+                Align::Left,
+            );
+            last_content_y = dr.y + 76.0;
         }
 
-        let skip_r = Rect::new(ix, dr.bottom() - 48.0 - 10.0, iw, 48.0);
-        self.draw_standings_box(ix, after_y + 10.0, iw, skip_r.y - 10.0);
-        if self.ui.button_primary("skip_ai", skip_r, "Skip AI (Space)", true) {
+        let skip_r = Rect::new(ix, dr.bottom() - 48.0 - 8.0, iw, 48.0);
+        if side_dock && self.draw_standings_box(ix, last_content_y + 12.0, iw, skip_r.y - 10.0) {
+            self.dock_slack_px = 0;
+        } else {
+            self.dock_slack_px = (skip_r.y - last_content_y).max(0.0).round() as i32;
+        }
+        if self
+            .ui
+            .button_primary("skip_ai", skip_r, "Skip AI (Space)", true)
+        {
             self.skip_all_ai_turns();
         }
     }
 
-    fn draw_dock_battle(&mut self, dr: Rect) {
-        let Some(b_state) = &self.battle else { return };
+    fn draw_dock_battle(&mut self, dr: Rect, side_dock: bool) {
+        let Some(b_state) = &self.battle else {
+            return;
+        };
         let res = b_state.res.clone();
         let rolling = b_state.roll_t > 0.0;
         let theme = self.ui.theme;
-        let desk = self.is_desktop_wide() && dr.w >= 380.0;
+        let desk = side_dock && self.is_desktop_wide() && dr.w >= 380.0;
+        let (ix, iw) = self.inner_dock_span(dr, side_dock);
 
-        let pad = if desk { 14.0 } else { 12.0 };
-        let ix = dr.x + pad;
-        let iw = dr.w - pad * 2.0;
-
-        let def_name = match res.defender {
-            Some(d) => self.gs.players[d as usize].name.as_str(),
-            None => "Neutral",
+        let (def_name, def_badge) = match res.defender {
+            Some(d) => {
+                let pl = &self.gs.players[d as usize];
+                (pl.name.as_str(), pl.badge)
+            }
+            None => ("Neutral", '·'),
         };
         let header = if rolling {
             format!(
                 "Battle: {} vs {} ({})",
-                ISLANDS[res.from].name, ISLANDS[res.to].name, def_name
+                self.gs.map.islands[res.from].name, self.gs.map.islands[res.to].name, def_name
             )
         } else if res.conquered {
-            format!("CONQUERED {}!", ISLANDS[res.to].name)
+            format!("{} conquered!", self.gs.map.islands[res.to].name)
         } else {
             format!(
-                "{} (You·{}) vs {} ({}·{})",
-                ISLANDS[res.from].name,
+                "{} (Y {}) vs {} ({} {})",
+                self.gs.map.islands[res.from].name,
                 res.att_remaining,
-                ISLANDS[res.to].name,
-                def_name,
+                self.gs.map.islands[res.to].name,
+                def_badge,
                 res.def_remaining
             )
-        };
-        let h_col = if !rolling && res.conquered {
-            theme.green
-        } else {
-            theme.ink
         };
         self.ui.text_fit(
             &header,
             ix,
-            dr.y + if desk { 22.0 } else { 19.0 },
+            dr.y + 18.0,
             if desk { 20.0 } else { 16.0 },
             iw,
-            h_col,
+            if !rolling && res.conquered {
+                theme.green
+            } else {
+                theme.ink
+            },
             Align::Left,
         );
 
-        // Cohesive bounded dice arena card so ATK/DEF labels, dice, and status stay tightly grouped on all screens.
-        let btn_y = dr.bottom() - 46.0 - 10.0;
-        let arena_top = dr.y + if desk { 40.0 } else { 33.0 };
-        let arena_h = if desk {
-            (btn_y - arena_top - 12.0).clamp(128.0, 140.0)
+        let btn_h = 48.0;
+        let btn_y = dr.bottom() - btn_h - 8.0;
+        let arena_top = dr.y + if desk { 36.0 } else { 32.0 };
+        let arena_h = if side_dock {
+            152.0f32.min((btn_y - arena_top - 10.0).max(120.0))
         } else {
-            (btn_y - arena_top - 8.0).clamp(96.0, 124.0)
+            (btn_y - arena_top - 8.0).max(120.0)
         };
         let arena_r = Rect::new(ix, arena_top, iw, arena_h);
         self.ui.card(arena_r);
 
-        let pad_in = if desk { 12.0 } else { 10.0 };
+        let dice_rects = self.compute_battle_dice_rects(dr, &res);
+        self.last_battle_dice_rects = dice_rects.clone();
+
+        let pad_in = if desk { 12.0 } else { 8.0 };
         let ax = arena_r.x + pad_in;
         let aw = arena_r.w - pad_in * 2.0;
-        let die_s = if desk {
-            42.0f32.min((aw - 48.0) / 5.2)
+
+        let cap_sz = if desk { 18.0 } else { 16.0 };
+        let cap_y = arena_top + 13.0;
+        self.ui
+            .text("Attacker Y", ax, cap_y, cap_sz, theme.ink, Align::Left);
+        let def_hdr = if res.defender.is_some() {
+            format!("Defender {def_badge}")
         } else {
-            ((arena_h - 60.0) * 0.92).clamp(32.0, 40.0).min((aw - 48.0) / 5.2)
+            "Defender ·".to_string()
         };
-        let die_y = (arena_top + if desk { 28.0 } else { 21.0 }).round();
+        self.ui
+            .text(&def_hdr, ax + aw, cap_y, cap_sz, theme.ink, Align::Right);
 
         let att_fill = theme.player_color(Some(res.attacker));
+        let att_pip = theme.player_badge_ink(Some(res.attacker));
         let def_fill = theme.player_color(res.defender);
-        let white = Color::new(1.0, 1.0, 1.0, 1.0);
-
-        // Animate rolling pips deterministically from `self.time` until settled.
+        let def_pip = theme.player_badge_ink(res.defender);
         let tick = (self.time * 24.0) as u8;
-        let def_n = res.def_dice.len();
-        let gap = 7.0;
-
-        let cap_sz = if desk { 18.0 } else { 12.0 };
-        let cap_y = arena_top + if desk { 14.0 } else { 11.0 };
-        self.ui.text("ATK", ax, cap_y, cap_sz, theme.ink_dim, Align::Left);
-        self.ui.text("DEF", ax + aw, cap_y, cap_sz, theme.ink_dim, Align::Right);
 
         for (i, &val) in res.att_dice.iter().enumerate() {
-            let shown = if rolling { ((tick.wrapping_add(i as u8 * 2)) % 6) + 1 } else { val };
-            let r = Rect::new(ax + i as f32 * (die_s + gap), die_y, die_s, die_s);
-            draw_die(r, shown, att_fill, white, white);
+            let shown = if rolling {
+                ((tick.wrapping_add(i as u8 * 2)) % 6) + 1
+            } else {
+                val
+            };
+            let r = dice_rects[i];
+            draw_die(r, shown, att_fill, att_pip, theme.border);
         }
 
+        let att_n = res.att_dice.len();
         for (i, &val) in res.def_dice.iter().enumerate() {
-            let shown = if rolling { ((tick.wrapping_add(i as u8 * 3 + 1)) % 6) + 1 } else { val };
-            let rx = ax + aw - (def_n - i) as f32 * die_s - (def_n - 1 - i) as f32 * gap;
-            let r = Rect::new(rx, die_y, die_s, die_s);
-            draw_die(r, shown, def_fill, white, white);
+            let shown = if rolling {
+                ((tick.wrapping_add(i as u8 * 3 + 1)) % 6) + 1
+            } else {
+                val
+            };
+            let r = dice_rects[att_n + i];
+            draw_die(r, shown, def_fill, def_pip, theme.border);
+
+            if !rolling && res.def_bonus != DefenceBonus::None {
+                let raw_val = res.def_dice_raw.get(i).copied().unwrap_or(val);
+                if raw_val != val {
+                    // Show raw value small & struck-through at top-left of die + bonus chip under die
+                    let tag_r = Rect::new(r.x, r.y - 16.0, 20.0, 16.0);
+                    self.ui.plate(tag_r, theme.panel, Some(theme.border));
+                    let raw_s = raw_val.to_string();
+                    self.ui.text(
+                        &raw_s,
+                        tag_r.x + tag_r.w * 0.5,
+                        tag_r.y + tag_r.h * 0.5,
+                        14.0,
+                        theme.ink_dim,
+                        Align::Center,
+                    );
+                    draw_line(
+                        tag_r.x + 3.0,
+                        tag_r.y + tag_r.h * 0.5,
+                        tag_r.right() - 3.0,
+                        tag_r.y + tag_r.h * 0.5,
+                        1.6,
+                        theme.red,
+                    );
+
+                    let chip = match res.def_bonus {
+                        DefenceBonus::Fortified => "+1",
+                        DefenceBonus::RockyShore => "re-roll",
+                        DefenceBonus::None => "",
+                    };
+                    let cw = (self.ui.text_size(chip, 14.0).x + 8.0).max(26.0);
+                    let cr = Rect::new((r.x + (r.w - cw) * 0.5).round(), r.bottom() + 1.0, cw, 17.0);
+                    self.ui.plate(cr, theme.panel, Some(theme.gold));
+                    self.ui.text(
+                        chip,
+                        cr.x + cr.w * 0.5,
+                        cr.y + cr.h * 0.5,
+                        14.0,
+                        theme.gold,
+                        Align::Center,
+                    );
+                }
+            }
         }
 
-        let can_again = !res.conquered && self.gs.islands[res.from].units >= 2;
-        let (summary, sub_note) = if rolling {
-            (
-                "Rolling dice... tap dock to reveal".to_string(),
-                "Battle stays open until Stop / Continue",
-            )
+        let die_bottom = dice_rects
+            .first()
+            .map(|r| r.bottom())
+            .unwrap_or(arena_top + 74.0);
+        let has_mod_chip = !rolling && res.def_bonus != DefenceBonus::None;
+
+        let result_line = if rolling {
+            "Rolling dice… tap dock to reveal".to_string()
         } else if res.conquered {
-            (
-                format!("You: -{}   |   Defender: -{}", res.att_loss, res.def_loss),
-                "Island captured · tap Continue below",
-            )
-        } else if can_again {
-            (
-                format!("You: -{}   |   Defender: -{}", res.att_loss, res.def_loss),
-                "Choose Stop or Attack Again below",
+            format!(
+                "{} conquered! {} moved in (cap {}).",
+                self.gs.map.islands[res.to].name,
+                plural(res.moved_in, "unit"),
+                self.gs.capacity(res.to)
             )
         } else {
-            (
-                format!("You: -{}   |   Defender: -{}", res.att_loss, res.def_loss),
-                "1 unit left on origin · tap Continue",
+            format!(
+                "You lost {}, {} lost {}.",
+                plural(res.att_loss, "unit"),
+                def_name,
+                plural(res.def_loss, "unit")
             )
         };
-        let sum_y = (die_y + die_s + if desk { 20.0 } else { 14.0 }).min(arena_r.bottom() - if desk { 30.0 } else { 22.0 });
+
+        let bonus_caption = match (!rolling, res.def_bonus) {
+            (true, DefenceBonus::Fortified) => Some("Fortified (Large): +1 on top die"),
+            (true, DefenceBonus::RockyShore) => Some("Rocky shore (Skerry): re-rolled 1s"),
+            _ => None,
+        };
+
+        let res_sz = if desk { 18.0 } else { 16.0 };
+        let sum_y = (die_bottom + if has_mod_chip { 27.0 } else { 18.0 })
+            .min(arena_r.bottom() - if bonus_caption.is_some() { 26.0 } else { 13.0 });
         self.ui.text_fit(
-            &summary,
+            &result_line,
             dr.x + dr.w * 0.5,
             sum_y,
-            if desk { 18.0 } else { 13.5 },
+            res_sz,
             aw,
             theme.ink,
             Align::Center,
         );
-        self.ui.text_fit(
-            sub_note,
-            dr.x + dr.w * 0.5,
-            (sum_y + if desk { 22.0 } else { 16.0 }).min(arena_r.bottom() - if desk { 10.0 } else { 7.0 }),
-            if desk { 18.0 } else { 12.0 },
-            aw,
-            theme.ink_dim,
-            Align::Center,
-        );
+        if let Some(bcap) = bonus_caption {
+            self.ui.text_fit(
+                bcap,
+                dr.x + dr.w * 0.5,
+                (sum_y + 18.0).min(arena_r.bottom() - 9.0),
+                14.0,
+                aw,
+                theme.gold,
+                Align::Center,
+            );
+        }
 
-        self.draw_standings_box(ix, arena_r.bottom() + 16.0, iw, btn_y - 10.0);
+        if side_dock && self.draw_standings_box(ix, arena_r.bottom() + 14.0, iw, btn_y - 10.0) {
+            self.dock_slack_px = 0;
+        } else {
+            self.dock_slack_px = (btn_y - arena_r.bottom()).max(0.0).round() as i32;
+        }
 
-        // Action buttons: while rolling, tapping "Skip Roll" OR anywhere on the battle dock skips the roll
-        // and reveals the settled result without closing the battle.
+        let can_again = !res.conquered && self.gs.islands[res.from].units >= 2;
         if rolling {
-            let sr = Rect::new(ix, btn_y, iw, 46.0);
+            let sr = Rect::new(ix, btn_y, iw, btn_h);
             let skip_clicked = self.ui.button("battle_stop", sr, "Skip Roll", true);
             if self.ui.p.pressed && dr.contains(self.ui.p.pos) {
                 self.ui.p.consumed = true;
@@ -1892,13 +3588,18 @@ impl App {
                 }
             }
         } else if can_again {
-            let bw = ((iw - 10.0) * 0.5).floor();
-            let stop_r = Rect::new(ix, btn_y, bw, 46.0);
-            let again_r = Rect::new(stop_r.right() + 10.0, btn_y, iw - bw - 10.0, 46.0);
+            let bw = ((iw - 10.0) * 0.44).floor();
+            let stop_r = Rect::new(ix, btn_y, bw, btn_h);
+            let again_r = Rect::new(stop_r.right() + 10.0, btn_y, iw - bw - 10.0, btn_h);
             if self.ui.button("battle_stop", stop_r, "Stop", true) {
                 self.battle = None;
+                let layout = self.current_layout();
+                self.log_snapshot(&layout);
             }
-            if self.ui.button_primary("attack_again", again_r, "Attack Again", true) {
+            if self
+                .ui
+                .button_primary("attack_again", again_r, "Attack Again", true)
+            {
                 self.battle = None;
                 self.apply_player_action(Action::Attack {
                     from: res.from,
@@ -1906,29 +3607,32 @@ impl App {
                 });
             }
         } else {
-            let done_r = Rect::new(ix, btn_y, iw, 46.0);
-            if self.ui.button_primary("battle_stop", done_r, "Continue", true) {
+            let done_r = Rect::new(ix, btn_y, iw, btn_h);
+            if self
+                .ui
+                .button_primary("battle_stop", done_r, "Continue", true)
+            {
                 let conquered_to = res.conquered.then_some(res.to);
                 self.battle = None;
                 if let Some(cid) = conquered_to {
                     self.selected = Some(cid);
                 }
+                let layout = self.current_layout();
+                self.log_snapshot(&layout);
             }
         }
     }
 
-    fn draw_dock_produce(&mut self, dr: Rect) {
+    fn draw_dock_produce(&mut self, dr: Rect, side_dock: bool) {
         let theme = self.ui.theme;
-        let desk = self.is_desktop_wide() && dr.w >= 380.0;
-        let pad = if desk { 14.0 } else { 12.0 };
-        let ix = dr.x + pad;
-        let iw = dr.w - pad * 2.0;
+        let desk = side_dock && self.is_desktop_wide() && dr.w >= 380.0;
+        let (ix, iw) = self.inner_dock_span(dr, side_dock);
 
-        // Calculate total yields for player 0 so Produce screen communicates clearly.
         let mut yields = [0i32; 3];
         for (idx, ist) in self.gs.islands.iter().enumerate() {
             if ist.owner == Some(0) {
-                yields[ISLANDS[idx].good.idx()] += ISLANDS[idx].size as i32;
+                let def = &self.gs.map.islands[idx];
+                yields[def.good.idx()] += def.size.production();
             }
         }
         self.ui.text_fit(
@@ -1937,129 +3641,104 @@ impl App {
                 yields[0], yields[1], yields[2]
             ),
             ix,
-            dr.y + if desk { 21.0 } else { 19.0 },
-            if desk { 18.0 } else { 15.5 },
+            dr.y + 18.0,
+            if desk { 18.0 } else { 16.0 },
             iw,
             theme.ink,
             Align::Left,
         );
 
-        let sub = if let Some(sel) = self.selected {
-            let def = ISLANDS[sel];
+        let sub = if let Some(sel) = self.selected.filter(|&s| s < self.gs.map.len()) {
+            let def = &self.gs.map.islands[sel];
             let ist = self.gs.islands[sel];
             let who = ist
                 .owner
                 .map(|o| self.gs.players[o as usize].name.as_str())
                 .unwrap_or("Neutral");
             format!(
-                "{}: {} +{} · {} ({} units)",
+                "{} ({}) · {} +{} · {} ({}/{})",
                 def.name,
+                def.size.name(),
                 def.good.name(),
-                def.size,
+                def.size.production(),
                 who,
-                ist.units
+                ist.units,
+                def.size.capacity()
             )
-        } else if self.gs.round == 1 {
-            "First-turn tip: Tap Next: Trade to buy missing goods for units.".to_string()
         } else {
-            "Tap any island to inspect, or proceed to the market.".to_string()
-        };
-        let after_tip = self.ui.text_wrap(
-            &sub,
-            ix,
-            dr.y + if desk { 45.0 } else { 40.0 },
-            if desk { 18.0 } else { 13.5 },
-            iw,
-            if desk { 21.0 } else { 17.0 },
-            2,
-            theme.ink_dim,
-        );
-
-        let next_r = Rect::new(ix, dr.bottom() - 48.0 - 10.0, iw, 48.0);
-
-        // Resource harvest & stockpile summary cards fill the Produce dock cleanly on phones & desktop.
-        let cards_top = (after_tip + if desk { 6.0 } else { 2.0 }).max(dr.y + if desk { 72.0 } else { 62.0 });
-        let cards_h = (next_r.y - cards_top - 10.0).min(if desk { 64.0 } else { 56.0 });
-        if cards_h >= 40.0 {
-            let cgap = 8.0;
-            let cw = ((iw - cgap * 2.0) / 3.0).floor();
-            let card_sz = if desk { 18.0 } else { 12.5 };
-            for (i, g) in Good::ALL.into_iter().enumerate() {
-                let cr = Rect::new(ix + i as f32 * (cw + cgap), cards_top, cw, cards_h);
-                self.ui.card(cr);
-                let top_cy = cr.y + cards_h * 0.34;
-                let bot_cy = cr.y + cards_h * 0.72;
-                draw_good_icon(g, cr.x + 12.0, top_cy, if desk { 6.8 } else { 6.0 }, theme.dark);
-                self.ui.text_fit(
-                    &format!("{} +{}", g.name(), yields[i]),
-                    cr.x + 24.0,
-                    top_cy,
-                    card_sz,
-                    (cw - 28.0).max(32.0),
-                    if yields[i] > 0 { theme.green } else { theme.ink_dim },
-                    Align::Left,
-                );
-                self.ui.text_fit(
-                    &format!("Stock: {}", self.gs.players[0].goods[i]),
-                    cr.x + 10.0,
-                    bot_cy,
-                    card_sz,
-                    (cw - 16.0).max(36.0),
-                    theme.ink,
-                    Align::Left,
-                );
-            }
-            self.draw_standings_box(ix, cards_top + cards_h + 18.0, iw, next_r.y - 10.0);
-        }
-
-        if self.ui.button_primary("next_phase", next_r, self.gs.phase.next_label(), true) {
-            self.apply_player_action(Action::NextPhase);
-        }
-    }
-
-    fn draw_dock_trade(&mut self, dr: Rect, side_dock: bool) {
-        let theme = self.ui.theme;
-        let desk = side_dock && self.is_desktop_wide() && dr.w >= 380.0;
-        let pad = if desk { 14.0 } else { 10.0 };
-        let iw = if side_dock {
-            dr.w - pad * 2.0
-        } else {
-            // Keep wide bottom docks (e.g. tablet 820) compact instead of leaving a wide gap.
-            (dr.w - pad * 2.0).min(480.0)
-        };
-        let ix = (dr.x + (dr.w - iw) * 0.5).round();
-
-        let hdr = if self.gs.round == 1 {
-            "Market · 1 Unit needs 1 Tar + 1 Fish + 1 Timber"
-        } else {
-            "Shared Market · Buy (+) raises price, Sell (-) lowers"
+            "Tap an island to inspect, or advance to Trade.".to_string()
         };
         self.ui.text_fit(
-            hdr,
+            &sub,
             ix,
-            dr.y + if desk { 19.0 } else { 16.0 },
-            if desk { 18.0 } else { 13.5 },
+            dr.y + 39.0,
+            if desk { 16.0 } else { 14.0 },
             iw,
             theme.ink_dim,
             Align::Left,
         );
 
-        let next_h = 46.0;
-        let next_y = dr.bottom() - next_h - 8.0;
-        let rows_top = dr.y + if desk { 36.0 } else { 28.0 };
-        let avail_h = (next_y - rows_top - 8.0).max(132.0);
-        let row_gap = if side_dock { 8.0 } else { 5.0 };
-        let row_h = ((avail_h - row_gap * 2.0) / 3.0).floor().clamp(44.0, 56.0);
-
-        let btn_w = if iw < 290.0 {
-            66.0
-        } else if !side_dock && iw >= 420.0 {
-            94.0
-        } else if desk {
-            88.0
+        let next_r = Rect::new(ix, dr.bottom() - 48.0 - 8.0, iw, 48.0);
+        let cards_top = dr.y + 54.0;
+        let cards_h = if side_dock {
+            60.0
         } else {
-            78.0
+            (next_r.y - cards_top - 10.0).clamp(44.0, 62.0)
         };
+        let cgap = 8.0;
+        let cw = ((iw - cgap * 2.0) / 3.0).floor();
+        let card_sz = if desk { 16.0 } else { 14.0 };
+        for (i, g) in Good::ALL.into_iter().enumerate() {
+            let cr = Rect::new(ix + i as f32 * (cw + cgap), cards_top, cw, cards_h);
+            self.ui.card(cr);
+            let top_cy = cr.y + cards_h * 0.34;
+            let bot_cy = cr.y + cards_h * 0.72;
+            draw_good_icon(g, cr.x + 11.0, top_cy, 5.8, theme.dark);
+            self.ui.text_fit(
+                &format!("{} +{}", g.name(), yields[i]),
+                cr.x + 21.0,
+                top_cy,
+                card_sz,
+                (cw - 24.0).max(32.0),
+                if yields[i] > 0 {
+                    theme.green
+                } else {
+                    theme.ink_dim
+                },
+                Align::Left,
+            );
+            self.ui.text_fit(
+                &format!("Stock ×{}", self.gs.players[0].goods[i]),
+                cr.x + 10.0,
+                bot_cy,
+                card_sz,
+                (cw - 14.0).max(36.0),
+                theme.ink,
+                Align::Left,
+            );
+        }
+
+        let last_y = cards_top + cards_h;
+        if side_dock && self.draw_standings_box(ix, last_y + 16.0, iw, next_r.y - 10.0) {
+            self.dock_slack_px = 0;
+        } else {
+            self.dock_slack_px = (next_r.y - last_y).max(0.0).round() as i32;
+        }
+
+        if self
+            .ui
+            .button_primary("next_phase", next_r, self.gs.phase.next_label(), true)
+        {
+            self.apply_player_action(Action::NextPhase);
+        }
+    }
+
+    fn draw_trade_rows(&mut self, ix: f32, rows_top: f32, iw: f32, avail_h: f32, desk: bool) -> f32 {
+        let theme = self.ui.theme;
+        let row_gap = 5.0;
+        let row_h = ((avail_h - row_gap * 2.0) / 3.0).floor().clamp(44.0, 56.0);
+        let btn_w = ((iw - 110.0) * 0.5).floor().clamp(100.0, 168.0);
+        let two_line_btn = btn_w < 145.0;
 
         for (i, g) in Good::ALL.into_iter().enumerate() {
             let ry = rows_top + i as f32 * (row_h + row_gap);
@@ -2073,38 +3752,154 @@ impl App {
             let sell_r = Rect::new(buy_r.x - btn_w - 6.0, ry, btn_w, row_h);
 
             let cy = ry + row_h * 0.5;
-            draw_good_icon(g, ix + 8.0, cy, 7.0, theme.dark);
-            draw_trend_arrow(trend, ix + 24.0, cy, 5.5, &theme);
+            draw_good_icon(g, ix + 8.0, cy, 6.5, theme.dark);
+            draw_trend_arrow(trend, ix + 22.0, cy, 5.0, &theme);
 
-            let info_w = (sell_r.x - (ix + 34.0) - 6.0).max(50.0);
-            let info = format!("{} ({qty})", g.name());
+            let info_w = (sell_r.x - (ix + 31.0) - 4.0).max(48.0);
+            let info = format!("{} ×{qty}", g.name());
             self.ui.text_fit(
                 &info,
-                ix + 34.0,
+                ix + 31.0,
                 cy,
-                if desk { 18.0 } else { 15.0 },
+                if desk { 16.0 } else { 15.0 },
                 info_w,
                 theme.ink,
                 Align::Left,
             );
 
-            let sell_lbl = format!("- +{sell_p}m");
-            if self.ui.button(&format!("sell_{i}"), sell_r, &sell_lbl, qty > 0) {
+            let can_sell = qty > 0;
+            let sell_canon = format!("Sell 1 {} +{sell_p} mk", g.name());
+            let sell_clicked = if two_line_btn {
+                let l2 = if can_sell {
+                    format!("+{sell_p} mk")
+                } else {
+                    format!("No {} to sell", g.name())
+                };
+                self.ui.button_two_line(
+                    &format!("sell_{i}"),
+                    sell_r,
+                    &sell_canon,
+                    &format!("Sell 1 {}", g.name()),
+                    &l2,
+                    can_sell,
+                )
+            } else {
+                let vis = if can_sell {
+                    sell_canon.clone()
+                } else {
+                    format!("No {} to sell", g.name())
+                };
+                let clicked = self.ui.button_raw_labeled(
+                    &format!("sell_{i}"),
+                    sell_r,
+                    can_sell,
+                    false,
+                    false,
+                    &sell_canon,
+                );
+                self.ui.text_fit(
+                    &vis,
+                    sell_r.x + sell_r.w * 0.5,
+                    sell_r.y + sell_r.h * 0.5,
+                    if desk { 16.0 } else { 14.0 },
+                    sell_r.w - 8.0,
+                    if can_sell { theme.ink } else { theme.ink_dim },
+                    Align::Center,
+                );
+                clicked
+            };
+            if sell_clicked {
                 self.apply_player_action(Action::Sell(g));
             }
-            let buy_lbl = format!("+ -{buy_p}m");
-            if self.ui.button(&format!("buy_{i}"), buy_r, &buy_lbl, marks >= buy_p) {
+
+            let can_buy = marks >= buy_p;
+            let buy_canon = format!("Buy 1 {} −{buy_p} mk", g.name());
+            let buy_clicked = if two_line_btn {
+                let l2 = if can_buy {
+                    format!("−{buy_p} mk")
+                } else {
+                    format!("Need {buy_p} mk")
+                };
+                self.ui.button_two_line(
+                    &format!("buy_{i}"),
+                    buy_r,
+                    &buy_canon,
+                    &format!("Buy 1 {}", g.name()),
+                    &l2,
+                    can_buy,
+                )
+            } else {
+                let vis = if can_buy {
+                    buy_canon.clone()
+                } else {
+                    format!("Need {buy_p} mk")
+                };
+                let clicked = self.ui.button_raw_labeled(
+                    &format!("buy_{i}"),
+                    buy_r,
+                    can_buy,
+                    false,
+                    false,
+                    &buy_canon,
+                );
+                self.ui.text_fit(
+                    &vis,
+                    buy_r.x + buy_r.w * 0.5,
+                    buy_r.y + buy_r.h * 0.5,
+                    if desk { 16.0 } else { 14.0 },
+                    buy_r.w - 8.0,
+                    if can_buy { theme.ink } else { theme.ink_dim },
+                    Align::Center,
+                );
+                clicked
+            };
+            if buy_clicked {
                 self.apply_player_action(Action::Buy(g));
             }
         }
+        rows_top + 3.0 * row_h + 2.0 * row_gap
+    }
 
-        let rows_bottom = rows_top + 3.0 * row_h + 2.0 * row_gap;
-        if side_dock {
-            self.draw_standings_box(ix, rows_bottom + 18.0, iw, next_y - 10.0);
+    fn draw_dock_trade(&mut self, dr: Rect, side_dock: bool) {
+        let theme = self.ui.theme;
+        let desk = side_dock && self.is_desktop_wide() && dr.w >= 380.0;
+        let (ix, iw) = self.inner_dock_span(dr, side_dock);
+
+        let hdr = format!(
+            "Market · {} mk · 1 Unit = 1 Tar + 1 Fish + 1 Timber",
+            self.gs.players[0].marks
+        );
+        self.ui.text_fit(
+            &hdr,
+            ix,
+            dr.y + 15.0,
+            if desk { 16.0 } else { 14.0 },
+            iw,
+            theme.ink_dim,
+            Align::Left,
+        );
+
+        let next_h = 46.0;
+        let next_y = dr.bottom() - next_h - 8.0;
+        let rows_top = dr.y + 26.0;
+        let avail_h = if side_dock {
+            162.0
+        } else {
+            (next_y - rows_top - 8.0).max(136.0)
+        };
+        let rows_bottom = self.draw_trade_rows(ix, rows_top, iw, avail_h, desk);
+
+        if side_dock && self.draw_standings_box(ix, rows_bottom + 16.0, iw, next_y - 10.0) {
+            self.dock_slack_px = 0;
+        } else {
+            self.dock_slack_px = (next_y - rows_bottom).max(0.0).round() as i32;
         }
 
         let next_r = Rect::new(ix, next_y, iw, next_h);
-        if self.ui.button_primary("next_phase", next_r, self.gs.phase.next_label(), true) {
+        if self
+            .ui
+            .button_primary("next_phase", next_r, self.gs.phase.next_label(), true)
+        {
             self.apply_player_action(Action::NextPhase);
         }
     }
@@ -2112,102 +3907,297 @@ impl App {
     fn draw_dock_conquer(&mut self, dr: Rect, side_dock: bool) {
         let theme = self.ui.theme;
         let desk = side_dock && self.is_desktop_wide() && dr.w >= 380.0;
-        let pad = if desk { 14.0 } else { 12.0 };
-        let ix = dr.x + pad;
-        let iw = dr.w - pad * 2.0;
+        let (ix, iw) = self.inner_dock_span(dr, side_dock);
+
+        // Bottom-dock Market-in-Conquer swap (§7.5)
+        if !side_dock && self.conquer_market_open {
+            let hdr = format!("Market in Conquer · {} mk", self.gs.players[0].marks);
+            self.ui
+                .text_fit(&hdr, ix, dr.y + 15.0, 14.0, iw, theme.ink_dim, Align::Left);
+            let btn_h = 46.0;
+            let btn_y = dr.bottom() - btn_h - 8.0;
+            let rows_top = dr.y + 26.0;
+            let avail_h = (btn_y - rows_top - 8.0).max(136.0);
+            let rows_bottom = self.draw_trade_rows(ix, rows_top, iw, avail_h, false);
+            self.dock_slack_px = (btn_y - rows_bottom).max(0.0).round() as i32;
+
+            let gap = 8.0;
+            let back_w = (iw * 0.42).floor();
+            let back_r = Rect::new(ix, btn_y, back_w, btn_h);
+            let next_r = Rect::new(back_r.right() + gap, btn_y, iw - back_w - gap, btn_h);
+            if self.ui.button("market_close", back_r, "‹ Back", true) {
+                self.conquer_market_open = false;
+                self.audio.play(Sfx::Click);
+            }
+            if self
+                .ui
+                .button_primary("next_phase", next_r, self.gs.phase.next_label(), true)
+            {
+                self.apply_player_action(Action::NextPhase);
+            }
+            return;
+        }
 
         let own_selected = self
             .selected
-            .filter(|&s| self.gs.islands[s].owner == Some(0));
-        let can_afford = self.gs.players[0].can_raise_unit();
-        let can_raise = own_selected.is_some() && can_afford;
+            .filter(|&s| s < self.gs.map.len() && self.gs.islands[s].owner == Some(0));
+        let raise_blk = self.gs.raise_block(0, self.selected);
+        let can_raise = raise_blk.is_none();
+        let raise_reason = raise_blk.map(|b| b.label());
 
-        let line1 = match self.selected {
+        let quick_buy_cost = match raise_blk {
+            Some(RaiseBlock::Missing { tar, fish, timber }) => {
+                let c = self.gs.missing_buy_cost(tar, fish, timber);
+                (self.gs.players[0].marks >= c).then_some(c)
+            }
+            _ => None,
+        };
+
+        let line1 = match self.selected.filter(|&s| s < self.gs.map.len()) {
             Some(sel) => {
-                let def = ISLANDS[sel];
+                let def = &self.gs.map.islands[sel];
                 let ist = self.gs.islands[sel];
                 let who = ist
                     .owner
                     .map(|o| self.gs.players[o as usize].name.as_str())
                     .unwrap_or("Neutral");
                 format!(
-                    "{} · {} ({} units) · {} +{}",
+                    "{} ({}) · {} ({} / cap {}) · {} +{}",
                     def.name,
+                    def.size.name(),
                     who,
-                    ist.units,
+                    plural(ist.units, "unit"),
+                    def.size.capacity(),
                     def.good.name(),
-                    def.size
+                    def.size.production()
                 )
             }
-            None => "Tap one of your islands [Y] to command".to_string(),
+            None => "Conquer · Tap one of your islands [Y] to command".to_string(),
         };
         self.ui.text_fit(
             &line1,
             ix,
-            dr.y + if desk { 22.0 } else { 20.0 },
-            if desk { 18.0 } else { 15.5 },
+            dr.y + 19.0,
+            if desk { 18.0 } else { 15.0 },
             iw,
             theme.ink,
             Align::Left,
         );
 
-        let line2 = if self.hint_t > 0.0 && !self.hint_msg.is_empty() {
-            self.hint_msg.clone()
+        // Inline tactical hint with vector sword/arrow icons when an own 2+ unit island is selected
+        let hint_y = dr.y + 42.0;
+        let content_bottom = if self.hint_t > 0.0 && !self.hint_msg.is_empty() {
+            self.ui.text_wrap(
+                &self.hint_msg,
+                ix,
+                hint_y,
+                if desk { 16.0 } else { 14.0 },
+                iw,
+                18.0,
+                2,
+                theme.gold,
+            )
         } else if let Some(sel) = own_selected {
             if self.gs.islands[sel].units >= 2 {
-                "Tap red lane to attack, green lane to move 1 unit.".to_string()
-            } else if can_afford {
-                "1 unit here - raise +1 unit so you can attack!".to_string()
+                draw_swords_icon(ix + 7.0, hint_y, 5.5, theme.red);
+                let p1 = "Attack lane to fight,";
+                self.ui
+                    .text(p1, ix + 18.0, hint_y, 14.0, theme.ink_dim, Align::Left);
+                let w1 = self.ui.text_size(p1, 14.0).x;
+                let line2_needed = 18.0 + w1 + 175.0 > iw;
+                if line2_needed {
+                    draw_arrow_icon(ix + 7.0, hint_y + 18.0, vec2(1.0, 0.0), 5.2, theme.green);
+                    self.ui.text_fit(
+                        "Move lane to shift 1 unit.",
+                        ix + 18.0,
+                        hint_y + 18.0,
+                        14.0,
+                        iw - 20.0,
+                        theme.ink_dim,
+                        Align::Left,
+                    );
+                    hint_y + 28.0
+                } else {
+                    let ax = ix + 26.0 + w1;
+                    draw_arrow_icon(ax, hint_y, vec2(1.0, 0.0), 5.2, theme.green);
+                    self.ui.text_fit(
+                        "Move lane to shift 1 unit.",
+                        ax + 10.0,
+                        hint_y,
+                        14.0,
+                        (iw - (ax + 10.0 - ix)).max(60.0),
+                        theme.ink_dim,
+                        Align::Left,
+                    );
+                    hint_y + 14.0
+                }
             } else {
-                "1 unit must stay on garrison. Select an island with 2+ units.".to_string()
+                let txt = "1 unit must stay on garrison. Raise +1 Unit or pick a 2+ unit island.";
+                self.ui.text_wrap(
+                    txt,
+                    ix,
+                    hint_y,
+                    if desk { 16.0 } else { 14.0 },
+                    iw,
+                    18.0,
+                    2,
+                    theme.ink_dim,
+                )
             }
-        } else if !can_afford {
-            "Need 1 Tar + 1 Fish + 1 Timber to raise a unit.".to_string()
         } else {
-            "Select your island to raise +1 unit or launch an attack.".to_string()
+            let txt = "Select your island to raise units, attack rivals, or shift forces.";
+            self.ui.text_wrap(
+                txt,
+                ix,
+                hint_y,
+                if desk { 16.0 } else { 14.0 },
+                iw,
+                18.0,
+                2,
+                theme.ink_dim,
+            )
         };
-        let l2_col = if self.hint_t > 0.0 {
-            theme.gold
-        } else {
-            theme.ink_dim
-        };
-        let after_hint = self.ui.text_wrap(
-            &line2,
-            ix,
-            dr.y + if desk { 46.0 } else { 42.0 },
-            if desk { 18.0 } else { 13.5 },
-            iw,
-            if desk { 21.0 } else { 17.0 },
-            2,
-            l2_col,
-        );
 
-        let raise_label = "+1 Unit (1T 1F 1W)";
         if side_dock {
             let next_r = Rect::new(ix, dr.bottom() - 48.0 - 10.0, iw, 48.0);
-            let raise_r = Rect::new(ix, next_r.y - 48.0 - 10.0, iw, 48.0);
-            self.draw_standings_box(ix, after_hint + 10.0, iw, raise_r.y - 10.0);
-            if self.ui.button("raise_unit", raise_r, raise_label, can_raise) {
+            let gap = 8.0;
+            let row2_y = next_r.y - 48.0 - 8.0;
+            let mkt_w = 104.0;
+            let raise_r = Rect::new(ix, row2_y, iw - mkt_w - gap, 48.0);
+            let mkt_r = Rect::new(raise_r.right() + gap, row2_y, mkt_w, 48.0);
+
+            let mut top_limit = raise_r.y - 8.0;
+            if let Some(cost) = quick_buy_cost {
+                let q_r = Rect::new(ix, raise_r.y - 44.0 - 6.0, iw, 44.0);
+                top_limit = q_r.y - 8.0;
+                if self.ui.button(
+                    "buy_missing",
+                    q_r,
+                    &format!("Buy missing −{cost} mk"),
+                    true,
+                ) {
+                    self.buy_missing_for_unit();
+                }
+            }
+
+            if self.conquer_market_open {
+                let m_top = content_bottom + 6.0;
+                let avail_m = (top_limit - m_top - 48.0).clamp(132.0, 162.0);
+                let mb = self.draw_trade_rows(ix, m_top, iw, avail_m, desk);
+                let close_r = Rect::new(ix, mb + 4.0, iw, 44.0);
+                if self.ui.button("market_close", close_r, "Close Market", true) {
+                    self.conquer_market_open = false;
+                    self.audio.play(Sfx::Click);
+                }
+                self.dock_slack_px = 0;
+            } else if self.draw_standings_box(ix, content_bottom + 10.0, iw, top_limit) {
+                self.dock_slack_px = 0;
+            } else {
+                self.dock_slack_px = (top_limit - content_bottom).max(0.0).round() as i32;
+            }
+
+            let raise_clicked = if let Some(ref rsn) = raise_reason {
+                self.ui
+                    .button_two_line("raise_unit", raise_r, "+1 Unit", "+1 Unit", rsn, false)
+            } else {
+                self.ui.button("raise_unit", raise_r, "+1 Unit", true)
+            };
+            if raise_clicked {
                 if let Some(sel) = own_selected {
                     self.apply_player_action(Action::RaiseUnit { island: sel });
                 }
             }
-            if self.ui.button_primary("next_phase", next_r, self.gs.phase.next_label(), true) {
+            if self
+                .ui
+                .button_toggle("market", mkt_r, "Market", self.conquer_market_open)
+            {
+                self.conquer_market_open = !self.conquer_market_open;
+                self.audio.play(Sfx::Click);
+            }
+            if self
+                .ui
+                .button_primary("next_phase", next_r, self.gs.phase.next_label(), true)
+            {
                 self.apply_player_action(Action::NextPhase);
             }
         } else {
-            let btn_y = dr.bottom() - 48.0 - 10.0;
-            let gap = 10.0;
-            let raise_w = (iw * 0.56).floor();
-            let next_w = iw - raise_w - gap;
+            // Bottom Conquer dock (176 px): middle row (reason / Buy missing + Market), bottom row (+1 Unit + End Turn)
+            let btn_y = dr.bottom() - 48.0 - 8.0;
+            let gap = 8.0;
+
+            // Optional middle strip right above bottom buttons so `dock_slack_px <= 24` ALWAYS holds!
+            let mid_y = btn_y - 44.0 - 6.0;
+            let mkt_w = 92.0;
+            let mkt_r = Rect::new(ix + iw - mkt_w, mid_y, mkt_w, 44.0);
+            if self
+                .ui
+                .button_toggle("market", mkt_r, "Market", self.conquer_market_open)
+            {
+                self.conquer_market_open = !self.conquer_market_open;
+                self.audio.play(Sfx::Click);
+            }
+            if let Some(cost) = quick_buy_cost {
+                let q_r = Rect::new(ix, mid_y, iw - mkt_w - gap, 44.0);
+                if self.ui.button(
+                    "buy_missing",
+                    q_r,
+                    &format!("Buy missing −{cost} mk"),
+                    true,
+                ) {
+                    self.buy_missing_for_unit();
+                }
+            } else if let Some(ref rsn) = raise_reason {
+                self.ui.text_fit(
+                    &format!("Raise: {rsn}"),
+                    ix,
+                    mid_y + 22.0,
+                    14.0,
+                    iw - mkt_w - gap,
+                    theme.ink_dim,
+                    Align::Left,
+                );
+            } else {
+                self.ui.text_fit(
+                    "Ready: 1 Tar + 1 Fish + 1 Timber -> +1 Unit",
+                    ix,
+                    mid_y + 22.0,
+                    14.0,
+                    iw - mkt_w - gap,
+                    theme.green,
+                    Align::Left,
+                );
+            }
+
+            self.dock_slack_px = (btn_y - (mid_y + 44.0)).max(0.0).round() as i32;
+
+            let raise_w = (iw * 0.52).floor();
             let raise_r = Rect::new(ix, btn_y, raise_w, 48.0);
-            let next_r = Rect::new(raise_r.right() + gap, btn_y, next_w, 48.0);
-            if self.ui.button("raise_unit", raise_r, raise_label, can_raise) {
+            let next_r = Rect::new(raise_r.right() + gap, btn_y, iw - raise_w - gap, 48.0);
+            let raise_clicked = if let Some(ref rsn) = raise_reason {
+                if raise_w >= 170.0 {
+                    self.ui.button_two_line(
+                        "raise_unit",
+                        raise_r,
+                        "+1 Unit",
+                        "+1 Unit",
+                        rsn,
+                        false,
+                    )
+                } else {
+                    self.ui.button("raise_unit", raise_r, "+1 Unit", false)
+                }
+            } else {
+                self.ui.button("raise_unit", raise_r, "+1 Unit", can_raise)
+            };
+            if raise_clicked {
                 if let Some(sel) = own_selected {
                     self.apply_player_action(Action::RaiseUnit { island: sel });
                 }
             }
-            if self.ui.button_primary("next_phase", next_r, self.gs.phase.next_label(), true) {
+            if self
+                .ui
+                .button_primary("next_phase", next_r, self.gs.phase.next_label(), true)
+            {
                 self.apply_player_action(Action::NextPhase);
             }
         }
@@ -2217,22 +4207,30 @@ impl App {
         let sw = screen_width();
         let sh = screen_height();
         let layout = Layout::full_bleed(sw, sh);
-        let st = MapDrawState {
-            gs: &self.gs,
-            selected: None,
-            cursor: None,
-            focused_island: None,
-            popups: &[],
-            highlight: None,
-            time: self.time,
-        };
-        draw_map(&mut self.ui, &layout, &st);
+        {
+            let st = MapDrawState {
+                gs: &self.gs,
+                geom: &self.game_geom,
+                view: MapView::default(),
+                zoom_bucket: 2,
+                selected: None,
+                cursor: None,
+                focused_island: None,
+                battle_pair: None,
+                popups: &[],
+                highlight: None,
+                time: self.time,
+                waves_frozen: self.waves_frozen(),
+                backdrop_only: false,
+            };
+            draw_map(&mut self.ui, &mut self.bg_cache, &layout, &st);
+        }
         self.ui.buttons.clear();
 
         let veil = if self.ui.theme.dark {
-            Color::new(0.02, 0.05, 0.10, 0.70)
+            Color::new(0.02, 0.05, 0.10, 0.72)
         } else {
-            Color::new(0.06, 0.16, 0.28, 0.44)
+            Color::new(0.06, 0.16, 0.28, 0.46)
         };
         draw_rectangle(0.0, 0.0, sw, sh, veil);
 
@@ -2244,67 +4242,67 @@ impl App {
         let short = sh < 460.0;
         let desk = self.is_desktop_wide();
 
-        let cw = (sw - 24.0).min(if short {
-            540.0
+        let cw = (sw - 20.0).min(if short {
+            560.0
         } else if desk {
-            568.0
+            580.0
         } else if sw >= 600.0 {
-            500.0
+            510.0
         } else {
             440.0
         });
         let rows = self.gs.players.len() as f32;
-        let row_h = if short { 28.0 } else if desk { 42.0 } else { 36.0 };
-        let ch = ((if short { 136.0 } else if desk { 196.0 } else { 164.0 }) + rows * row_h).min(sh - 16.0);
-        let card = Rect::new(((sw - cw) * 0.5).round(), ((sh - ch) * 0.5).round(), cw, ch);
+        let row_h = if short { 32.0 } else if desk { 42.0 } else { 38.0 };
+        let ch = ((if short { 150.0 } else if desk { 206.0 } else { 180.0 }) + rows * row_h)
+            .min(sh - 14.0);
+        let card = Rect::new(
+            ((sw - cw) * 0.5).round(),
+            ((sh - ch) * 0.5).round(),
+            cw,
+            ch,
+        );
         self.ui.panel(card);
 
-        let pad = if desk { 22.0 } else { 18.0 };
+        let pad = if desk { 22.0 } else { 16.0 };
         let ix = card.x + pad;
         let iw = card.w - pad * 2.0;
-        let mut y = card.y + if short { 22.0 } else if desk { 34.0 } else { 30.0 };
+        let mut y = card.y + if short { 24.0 } else if desk { 36.0 } else { 30.0 };
 
-        let headline = if won { "VICTORY!" } else { "DEFEAT" };
+        let (headline, reason_line) = self.gs.outcome_text_for(0);
         let h_col = if won {
             self.ui.theme.green
         } else {
             self.ui.theme.red
         };
-        let h_sz = if short { 24.0 } else if desk { 32.0 } else { 30.0 };
-        let pill_sz = if desk { 16.0 } else { 11.5 };
+        let h_sz = if sw >= 620.0 && !short { 36.0 } else { 28.0 };
         if won && self.new_best {
-            let hw = self.ui.text_size(headline, h_sz).x;
-            let pw = self.ui.text_size("NEW BEST", pill_sz).x + pill_sz * 1.3;
+            let hw = self.ui.text_size(&headline, h_sz).x;
+            let pw = self.ui.text_size("NEW BEST", 14.0).x + 18.0;
             let hx = card.x + (card.w - (hw + 10.0 + pw)) * 0.5;
-            self.ui.text(headline, hx, y, h_sz, h_col, Align::Left);
-            self.ui.pill("NEW BEST", hx + hw + 10.0, y, pill_sz, Align::Left);
+            self.ui.text(&headline, hx, y, h_sz, h_col, Align::Left);
+            self.ui
+                .pill("NEW BEST", hx + hw + 10.0, y, 14.0, Align::Left);
         } else {
-            self.ui.text(headline, card.x + card.w * 0.5, y, h_sz, h_col, Align::Center);
+            self.ui
+                .text(&headline, card.x + card.w * 0.5, y, h_sz, h_col, Align::Center);
         }
-        y += if short { 20.0 } else if desk { 30.0 } else { 26.0 };
+        y += if short { 22.0 } else if desk { 32.0 } else { 28.0 };
 
-        let wname = &self.gs.players[outcome.winner as usize].name;
-        let reason_txt = self.gs.outcome_reason_text(outcome);
-        let sub = if won {
-            format!("You triumphed in Round {} · {reason_txt}", self.gs.round)
-        } else {
-            format!("{wname} won in Round {} · {reason_txt}", self.gs.round)
-        };
-        let body_sz = if desk { 18.0 } else { 14.0 };
+        let sub_sz = if sw >= 620.0 && !short { 18.0 } else { 16.0 };
         self.ui.text_fit(
-            &sub,
+            &reason_line,
             card.x + card.w * 0.5,
             y,
-            body_sz,
+            sub_sz,
             iw,
-            self.ui.theme.ink_dim,
+            self.ui.theme.ink,
             Align::Center,
         );
-        y += if short { 18.0 } else if desk { 28.0 } else { 24.0 };
+        y += if short { 20.0 } else if desk { 28.0 } else { 24.0 };
 
-        // Standings sorted by wealth descending
         let mut order: Vec<u8> = self.gs.players.iter().map(|p| p.id).collect();
         order.sort_by_key(|&a| std::cmp::Reverse(self.gs.wealth(a)));
+        let stat_sz = 16.0;
 
         for (rank, pid) in order.into_iter().enumerate() {
             let p = &self.gs.players[pid as usize];
@@ -2316,18 +4314,25 @@ impl App {
             let w = self.gs.wealth(pid);
             let left = format!("{}. [{}] {}", rank + 1, p.badge, p.name);
             let right = if p.eliminated && isl_n == 0 {
-                format!("Eliminated · {}m cash · {w}m wealth", p.marks)
+                format!("out · {w} mk")
             } else {
-                format!("{isl_n} isl · {}m cash · {w}m wealth", p.marks)
+                format!("{isl_n} isl · {} mk cash · {w} mk", p.marks)
             };
-            self.ui.text(&left, rr.x + 14.0, rr.y + rr.h * 0.5, body_sz, self.ui.theme.ink, Align::Left);
-            let left_w = self.ui.text_size(&left, body_sz).x;
+            self.ui.text(
+                &left,
+                rr.x + 12.0,
+                rr.y + rr.h * 0.5,
+                stat_sz,
+                self.ui.theme.ink,
+                Align::Left,
+            );
+            let left_w = self.ui.text_size(&left, stat_sz).x;
             self.ui.text_fit(
                 &right,
                 rr.right() - 10.0,
                 rr.y + rr.h * 0.5,
-                body_sz,
-                (rr.w - left_w - 30.0).max(110.0),
+                stat_sz,
+                (rr.w - left_w - 26.0).max(100.0),
                 if p.eliminated && isl_n == 0 {
                     self.ui.theme.ink_dim
                 } else {
@@ -2338,7 +4343,7 @@ impl App {
             y += row_h;
         }
 
-        let btn_y = card.bottom() - 46.0 - if short { 12.0 } else if desk { 16.0 } else { 14.0 };
+        let btn_y = card.bottom() - 46.0 - if short { 10.0 } else { 14.0 };
         let gap = 10.0;
         let title_w = (iw * 0.38).floor();
         let again_w = iw - title_w - gap;
@@ -2349,91 +4354,227 @@ impl App {
             self.audio.play(Sfx::Click);
             self.log_state();
         }
-        if self.ui.button_primary("play_again", again_r, "Play Again", true) {
+        if self
+            .ui
+            .button_primary("play_again", again_r, "Play Again", true)
+        {
             self.start_match();
         }
+    }
+
+    fn help_full_text(&self) -> String {
+        let active_map = if self.screen == Screen::Title {
+            &self.setup_map
+        } else {
+            &self.gs.map
+        };
+        let n = active_map.len();
+        let dom = active_map.domination_target();
+        format!(
+            "How to play Saaristo. Win instantly by holding {dom} of {n} islands, or hold the most wealth after 12 rounds. How you lose: You are defeated if you lose your last island, or if a rival has more wealth than you when round 12 ends. Rivals who lose all islands are out. Phases: 1. Produce harvests Tar, Fish or Timber by island size. 2. Trade & Conquer: You can trade during Trade and Conquer. Spend 1 Tar + 1 Fish + 1 Timber to raise +1 Unit. Island sizes: Skerry +1 max 4 20 mk Rocky shore (re-rolls 1s once); Small +1 max 6 40 mk; Medium +2 max 9 70 mk; Large +3 max 12 110 mk Fortified (+1 top die)."
+        )
     }
 
     fn draw_help_overlay(&mut self) {
         if !self.help_open {
             return;
         }
-        // Only the Help modal controls should be active while Help is open.
         self.ui.buttons.clear();
 
         let sw = screen_width();
         let sh = screen_height();
         let veil = if self.ui.theme.dark {
-            Color::new(0.01, 0.03, 0.07, 0.80)
+            Color::new(0.01, 0.03, 0.07, 0.82)
         } else {
-            Color::new(0.05, 0.13, 0.24, 0.54)
+            Color::new(0.05, 0.13, 0.24, 0.56)
         };
         draw_rectangle(0.0, 0.0, sw, sh, veil);
 
         let short = sh < 460.0;
         let desk = self.is_desktop_wide();
-        let cw = (sw - 24.0).min(if short {
-            580.0
+        let cw = (sw - 16.0).min(if desk { 640.0 } else { 540.0 });
+        let ch = (if short {
+            sh - 14.0
         } else if desk {
-            604.0
-        } else if sw >= 600.0 {
             520.0
         } else {
-            470.0
-        });
-        let ch = (if short {
-            354.0f32
-        } else if desk {
-            540.0f32
-        } else {
-            440.0f32
+            490.0
         })
-        .min(sh - 16.0);
-        let card = Rect::new(((sw - cw) * 0.5).round(), ((sh - ch) * 0.5).round(), cw, ch);
+        .min(sh - 14.0);
+        let card = Rect::new(
+            ((sw - cw) * 0.5).round(),
+            ((sh - ch) * 0.5).round(),
+            cw,
+            ch,
+        );
         self.ui.panel(card);
 
-        let pad = if desk { 22.0 } else { 16.0 };
+        let pad = if desk { 22.0 } else { 14.0 };
         let ix = card.x + pad;
         let iw = card.w - pad * 2.0;
-        let mut y = card.y + if short { 22.0 } else if desk { 32.0 } else { 28.0 };
+        let mut y = card.y + if short { 22.0 } else { 28.0 };
 
-        self.ui.text(
-            "HOW TO PLAY SAARISTO",
+        let active_map = if self.screen == Screen::Title {
+            &self.setup_map
+        } else {
+            &self.gs.map
+        };
+        let dom = active_map.domination_target();
+        let total = active_map.len();
+
+        let hdr = format!(
+            "HOW TO PLAY SAARISTO  ({}/2)",
+            self.help_page + 1
+        );
+        self.ui.text_fit(
+            &hdr,
             ix,
             y,
-            if short { 18.0 } else if desk { 28.0 } else { 21.0 },
+            if desk { 24.0 } else { 18.0 },
+            iw,
             self.ui.theme.accent,
             Align::Left,
         );
-        y += if short { 22.0 } else if desk { 34.0 } else { 28.0 };
+        y += if short { 22.0 } else { 28.0 };
 
-        let lines: &[(&str, &str)] = &[
-            ("WIN:", "Own 12/16 islands (70%) OR hold most Wealth after 12 rounds."),
-            ("1. PRODUCE:", "Your islands harvest Tar, Fish or Timber (+1 to +3 by size)."),
-            ("2. TRADE:", "Buy (+) & sell (-) goods for Marks. Trades shift prices!"),
-            ("3. CONQUER:", "Spend 1 Tar + 1 Fish + 1 Timber to raise +1 Unit on your island."),
-            ("ATTACK:", "Tap your island (2+ units), then tap a red neighbor (Risk dice)."),
-            ("MOVE:", "Tap your island (2+ units), then tap a green owned neighbor."),
-            ("KEYS:", "Arrows + Enter island, N next phase, R raise, Space skip, Esc back."),
-        ];
-        let step_y = if short { 34.0 } else if desk { 54.0 } else { 44.0 };
-        let txt_sz = if desk { 18.0 } else { 13.5 };
-        let body_off = if desk { 20.0 } else { 15.0 };
-        for &(head, body) in lines {
-            self.ui.text(head, ix, y, txt_sz, self.ui.theme.gold, Align::Left);
-            self.ui.text_fit(body, ix, y + body_off, txt_sz, iw, self.ui.theme.ink, Align::Left);
-            y += step_y;
+        let txt_sz = if desk { 16.0 } else { 14.0 };
+        let line_h = if short { 17.0 } else if desk { 21.0 } else { 18.0 };
+        let gap_y = if short { 4.0 } else { 8.0 };
+
+        if self.help_page == 0 {
+            let win_body = format!(
+                "Win instantly by holding {dom} of {total} islands, or lead in Wealth after 12 rounds."
+            );
+            let items: [(&str, &str); 5] = [
+                ("HOW YOU WIN", &win_body),
+                (
+                    "HOW YOU LOSE",
+                    "You are defeated if you lose your last island, or if a rival has more wealth than you when round 12 ends. Rivals who lose all islands are out.",
+                ),
+                (
+                    "PRODUCE & TRADE",
+                    "Islands yield Tar, Fish or Timber. You can trade during Trade and Conquer!",
+                ),
+                (
+                    "CONQUER",
+                    "1 Tar + 1 Fish + 1 Timber raises +1 Unit. Attack (sword lane) or Move (arrow lane).",
+                ),
+                (
+                    "CONTROLS",
+                    "Pinch/wheel/+/- zoom (0 reset), S standings, T market, N next, R raise, Space skip.",
+                ),
+            ];
+            for (head, body) in items {
+                self.ui
+                    .text(head, ix, y, txt_sz, self.ui.theme.gold, Align::Left);
+                y = self.ui.text_wrap(
+                    body,
+                    ix,
+                    y + line_h,
+                    txt_sz,
+                    iw,
+                    line_h,
+                    if short { 2 } else { 3 },
+                    self.ui.theme.ink,
+                ) + gap_y;
+            }
+        } else {
+            self.ui.text(
+                "ISLAND SIZES (YIELD · CAPACITY · WEALTH · DEFENCE)",
+                ix,
+                y,
+                txt_sz,
+                self.ui.theme.gold,
+                Align::Left,
+            );
+            y += line_h + 4.0;
+            let rows = [
+                (
+                    "Skerry",
+                    "+1/turn · max 4 · 20 mk · Rocky shore (re-rolls 1s once)",
+                ),
+                ("Small", "+1/turn · max 6 · 40 mk · Standard dice"),
+                ("Medium", "+2/turn · max 9 · 70 mk · Standard dice"),
+                (
+                    "Large",
+                    "+3/turn · max 12 · 110 mk · Fortified (+1 top die, max 6)",
+                ),
+            ];
+            for (sz_name, desc) in rows {
+                let cr = Rect::new(ix, y - 8.0, iw, if short { 36.0 } else { 44.0 });
+                self.ui.card(cr);
+                self.ui.text(
+                    sz_name,
+                    cr.x + 10.0,
+                    cr.y + cr.h * 0.5,
+                    txt_sz,
+                    self.ui.theme.accent,
+                    Align::Left,
+                );
+                self.ui.text_fit(
+                    desc,
+                    cr.x + 78.0,
+                    cr.y + cr.h * 0.5,
+                    txt_sz,
+                    cr.w - 86.0,
+                    self.ui.theme.ink,
+                    Align::Left,
+                );
+                y += cr.h + 6.0;
+            }
+            if !short {
+                y += 6.0;
+                self.ui.text_wrap(
+                    "Conquered islands take at most their capacity in moving attackers; any extra units stay behind on the origin island.",
+                    ix,
+                    y,
+                    txt_sz,
+                    iw,
+                    line_h,
+                    2,
+                    self.ui.theme.ink_dim,
+                );
+            }
         }
 
-        let close_r = Rect::new(ix, card.bottom() - 46.0 - if desk { 16.0 } else { 12.0 }, iw, 46.0);
-        if self.ui.button_primary("close_help", close_r, "Got It", true) {
+        let btn_y = card.bottom() - 46.0 - 10.0;
+        let gap = 10.0;
+        let nav_w = (iw * 0.36).floor();
+        let nav_r = Rect::new(ix, btn_y, nav_w, 46.0);
+        let close_r = Rect::new(nav_r.right() + gap, btn_y, iw - nav_w - gap, 46.0);
+        if self.help_page == 0 {
+            if self.ui.button("help_next", nav_r, "Next ›", true) {
+                self.help_page = 1;
+                self.audio.play(Sfx::Click);
+            }
+        } else if self.ui.button("help_prev", nav_r, "‹ Back", true) {
+            self.help_page = 0;
+            self.audio.play(Sfx::Click);
+        }
+        if self
+            .ui
+            .button_primary("close_help", close_r, "Got It", true)
+        {
             self.help_open = false;
             self.audio.play(Sfx::Click);
             self.log_state();
         }
     }
 
-    fn ui_state_key(&self) -> (&'static str, u32, usize, bool, &'static str, &'static str, Option<usize>) {
+    fn ui_state_key(
+        &self,
+    ) -> (
+        &'static str,
+        u32,
+        usize,
+        bool,
+        &'static str,
+        &'static str,
+        Option<usize>,
+        bool,
+        bool,
+        u8,
+    ) {
         let scr = if self.help_open {
             "help"
         } else {
@@ -2450,18 +4591,43 @@ impl App {
             Some(b) if b.roll_t > 0.0 => "\"rolling\"",
             Some(_) => "\"settled\"",
         };
-        (scr, self.gs.round, self.gs.current, is_ai, phase, battle, self.selected)
+        (
+            scr,
+            self.gs.round,
+            self.gs.current,
+            is_ai,
+            phase,
+            battle,
+            self.selected,
+            self.conquer_market_open,
+            self.standings_open,
+            self.help_page,
+        )
+    }
+
+    fn current_raise_reason_json(&self) -> String {
+        if self.screen == Screen::Game
+            && self.gs.current == 0
+            && !self.autoplay
+            && self.gs.phase == Phase::Conquer
+        {
+            match self.gs.raise_block(0, self.selected) {
+                Some(b) => format!("\"{}\"", json_escape(&b.label())),
+                None => "null".into(),
+            }
+        } else {
+            "null".into()
+        }
     }
 
     fn draw_focus_and_emit_telemetry(&mut self, buttons_match_state: bool) {
         let fid = self.focused_control_id();
         let mut found_rect: Option<(String, Rect)> = None;
         if let Some(ref want) = fid {
-            if let Some((_, r, _)) = self.ui.buttons.iter().find(|(id, _, _)| id == want) {
-                found_rect = Some((want.clone(), *r));
-                // Islands already draw their focus ring in `draw_map`; draw button focus rings here.
+            if let Some(b) = self.ui.buttons.iter().find(|b| &b.id == want) {
+                found_rect = Some((want.clone(), b.rect));
                 if !want.starts_with("island_") {
-                    focus_ring(*r, self.ui.theme.dark);
+                    focus_ring(b.rect, self.ui.theme.dark);
                 }
             }
         }
@@ -2483,30 +4649,54 @@ impl App {
             }
 
             if !buttons_match_state {
-                // Force the next frame (which draws the post-transition widgets) to emit fresh UI telemetry.
                 self.last_ui_sig.clear();
                 return;
             }
 
-            let (scr, round, cur, is_ai, phase, battle_state, sel) = self.ui_state_key();
+            let (scr, round, cur, is_ai, phase, battle_state, sel, mkt_open, _st_open, _hp) =
+                self.ui_state_key();
             let turn = if is_ai { "ai" } else { "human" };
             let sel_state = sel.map(|s| s.to_string()).unwrap_or_else(|| "null".into());
-            let mut ui_json = format!(
-                "{{\"ev\":\"ui\",\"screen\":\"{scr}\",\"round\":{round},\"current\":{cur},\"turn\":\"{turn}\",\"phase\":\"{phase}\",\"battle\":{battle_state},\"selected\":{sel_state},\"buttons\":["
-            );
-            for (i, (id, r, enabled)) in self.ui.buttons.iter().enumerate() {
+            let min_txt = (self.ui.min_text_px_frame() * 10.0).round() / 10.0;
+            let zoom_val = (self.view.zoom * 100.0).round() / 100.0;
+            let raise_rsn = self.current_raise_reason_json();
+            let market_flag = mkt_open && self.gs.phase == Phase::Conquer && self.screen == Screen::Game;
+
+            let mut btns_arr = String::new();
+            let mut lbls_obj = String::new();
+            let mut first_lbl = true;
+            for (i, b) in self.ui.buttons.iter().enumerate() {
                 if i > 0 {
-                    ui_json.push(',');
+                    btns_arr.push(',');
                 }
-                ui_json.push_str(&format!(
-                    "{{\"id\":\"{id}\",\"x\":{},\"y\":{},\"w\":{},\"h\":{},\"enabled\":{enabled}}}",
-                    r.x.round() as i32,
-                    r.y.round() as i32,
-                    r.w.round() as i32,
-                    r.h.round() as i32
+                btns_arr.push_str(&format!(
+                    "{{\"id\":\"{}\",\"x\":{},\"y\":{},\"w\":{},\"h\":{},\"enabled\":{}}}",
+                    b.id,
+                    b.rect.x.round() as i32,
+                    b.rect.y.round() as i32,
+                    b.rect.w.round() as i32,
+                    b.rect.h.round() as i32,
+                    b.enabled
                 ));
+                if !b.label.is_empty() {
+                    if !first_lbl {
+                        lbls_obj.push(',');
+                    }
+                    first_lbl = false;
+                    lbls_obj.push_str(&format!(
+                        "\"{}\":\"{}\"",
+                        json_escape(&b.id),
+                        json_escape(&b.label)
+                    ));
+                }
             }
-            ui_json.push_str("]}");
+
+            let ui_json = format!(
+                "{{\"ev\":\"ui\",\"screen\":\"{scr}\",\"round\":{round},\"current\":{cur},\"turn\":\"{turn}\",\"phase\":\"{phase}\",\"battle\":{battle_state},\"selected\":{sel_state},\"min_text_px\":{min_txt},\"terrain_builds\":{},\"zoom\":{zoom_val},\"raise_reason\":{raise_rsn},\"market_open\":{market_flag},\"dock_slack_px\":{},\"version\":\"{VERSION}\",\"btn_labels\":{{{lbls_obj}}},\"buttons\":[{btns_arr}]}}",
+                self.total_terrain_builds(),
+                self.dock_slack_px
+            );
+
             if ui_json != self.last_ui_sig {
                 self.last_ui_sig = ui_json.clone();
                 self.debug_log(&ui_json);
@@ -2525,126 +4715,366 @@ impl App {
             }
         };
 
-        // Build hidden accessible button descriptors: (id, label, code, arg, Option<pressed>)
-        let mut btns: Vec<(String, String, i32, i32, Option<bool>)> = Vec::new();
+        let mut btns: Vec<A11yBtn> = Vec::new();
         let muted = self.audio.muted;
 
         if self.help_open {
-            btns.push(("close_help".into(), "Close rules".into(), ACT_CLOSE_HELP, 0, None));
+            if self.help_page == 0 {
+                btns.push(A11yBtn {
+                    id: "help_next".into(),
+                    label: "Next rules page".into(),
+                    code: ACT_HELP_PAGE,
+                    arg: 1,
+                    pressed: None,
+                    disabled: false,
+                });
+            } else {
+                btns.push(A11yBtn {
+                    id: "help_prev".into(),
+                    label: "Previous rules page".into(),
+                    code: ACT_HELP_PAGE,
+                    arg: -1,
+                    pressed: None,
+                    disabled: false,
+                });
+            }
+            btns.push(A11yBtn {
+                id: "close_help".into(),
+                label: "Close rules".into(),
+                code: ACT_CLOSE_HELP,
+                arg: 0,
+                pressed: None,
+                disabled: false,
+            });
         } else {
             match self.screen {
                 Screen::Title => {
-                    btns.push(("start".into(), "Start Match".into(), ACT_START, 0, None));
-                    for cnt in [1, 2, 3] {
-                        btns.push((
-                            format!("ais_{cnt}"),
-                            format!("{cnt} AI opponents"),
-                            ACT_SET_AIS,
-                            cnt,
-                            Some(self.ai_count == cnt as usize),
-                        ));
+                    if let Some(res_lbl) = self.resume_button_label() {
+                        btns.push(A11yBtn {
+                            id: "resume".into(),
+                            label: res_lbl,
+                            code: ACT_RESUME,
+                            arg: 0,
+                            pressed: None,
+                            disabled: false,
+                        });
+                        btns.push(A11yBtn {
+                            id: "discard_save".into(),
+                            label: "Discard saved match".into(),
+                            code: ACT_DISCARD_SAVE,
+                            arg: 0,
+                            pressed: None,
+                            disabled: false,
+                        });
                     }
-                    btns.push((
-                        "diff_0".into(),
-                        "Easy AI difficulty".into(),
-                        ACT_SET_DIFF,
-                        0,
-                        Some(self.difficulty == AiDifficulty::Easy),
-                    ));
-                    btns.push((
-                        "diff_1".into(),
-                        "Normal AI difficulty".into(),
-                        ACT_SET_DIFF,
-                        1,
-                        Some(self.difficulty == AiDifficulty::Normal),
-                    ));
-                    btns.push(("help".into(), "How to Play".into(), ACT_HELP, 0, None));
-                    btns.push(("mute".into(), "Mute sound".into(), ACT_MUTE, 0, Some(muted)));
+
+                    let start_lbl = if self.saved_game.is_some() {
+                        "New Match"
+                    } else {
+                        "Start Match"
+                    };
+                    btns.push(A11yBtn {
+                        id: "start".into(),
+                        label: start_lbl.into(),
+                        code: ACT_START,
+                        arg: 0,
+                        pressed: None,
+                        disabled: false,
+                    });
+
+                    let map_opts = [
+                        ("map_turku", "Turku archipelago (16 islands)", 0, matches!(self.selected_map, MapId::Turku)),
+                        ("map_aland", "Åland (18 islands)", 1, matches!(self.selected_map, MapId::Aland)),
+                        ("map_helsinki", "Helsinki–Porvoo (14 islands)", 2, matches!(self.selected_map, MapId::HelsinkiPorvoo)),
+                        ("map_kvarken", "Kvarken (20 islands)", 3, matches!(self.selected_map, MapId::Kvarken)),
+                        ("map_random", "Random archipelago", 4, matches!(self.selected_map, MapId::Random(_))),
+                    ];
+                    for (id, lbl, arg, is_sel) in map_opts {
+                        btns.push(A11yBtn {
+                            id: id.into(),
+                            label: lbl.into(),
+                            code: ACT_SET_MAP,
+                            arg,
+                            pressed: Some(is_sel),
+                            disabled: false,
+                        });
+                    }
+                    if matches!(self.selected_map, MapId::Random(_)) {
+                        btns.push(A11yBtn {
+                            id: "map_reseed".into(),
+                            label: format!("New layout (current #{})", self.rseed),
+                            code: ACT_MAP_RESEED,
+                            arg: 0,
+                            pressed: None,
+                            disabled: false,
+                        });
+                    }
+
+                    for cnt in [1, 2, 3] {
+                        btns.push(A11yBtn {
+                            id: format!("ais_{cnt}"),
+                            label: format!("{cnt} AI opponents"),
+                            code: ACT_SET_AIS,
+                            arg: cnt,
+                            pressed: Some(self.ai_count == cnt as usize),
+                            disabled: false,
+                        });
+                    }
+                    for (i, d) in AiDifficulty::ALL.into_iter().enumerate() {
+                        btns.push(A11yBtn {
+                            id: format!("diff_{i}"),
+                            label: format!("{} AI difficulty", d.name()),
+                            code: ACT_SET_DIFF,
+                            arg: i as i32,
+                            pressed: Some(self.difficulty == d),
+                            disabled: false,
+                        });
+                    }
+                    btns.push(A11yBtn {
+                        id: "help".into(),
+                        label: "How to Play".into(),
+                        code: ACT_HELP,
+                        arg: 0,
+                        pressed: None,
+                        disabled: false,
+                    });
+                    btns.push(A11yBtn {
+                        id: "mute".into(),
+                        label: "Mute sound".into(),
+                        code: ACT_MUTE,
+                        arg: 0,
+                        pressed: Some(muted),
+                        disabled: false,
+                    });
                 }
                 Screen::Game => {
+                    btns.push(A11yBtn {
+                        id: "standings".into(),
+                        label: "Archipelago standings".into(),
+                        code: ACT_TOGGLE_STANDINGS,
+                        arg: 0,
+                        pressed: Some(self.standings_open),
+                        disabled: false,
+                    });
+                    if self.view.zoom > 1.05 {
+                        btns.push(A11yBtn {
+                            id: "zoom_reset".into(),
+                            label: "Reset map zoom".into(),
+                            code: ACT_ZOOM,
+                            arg: 0,
+                            pressed: None,
+                            disabled: false,
+                        });
+                    }
+
                     if self.gs.current != 0 || self.autoplay {
-                        btns.push(("skip_ai".into(), "Skip AI turn".into(), ACT_SKIP_AI, 0, None));
+                        btns.push(A11yBtn {
+                            id: "skip_ai".into(),
+                            label: "Skip AI turn".into(),
+                            code: ACT_SKIP_AI,
+                            arg: 0,
+                            pressed: None,
+                            disabled: false,
+                        });
                     } else if let Some(b) = &self.battle {
                         if b.roll_t > 0.0 {
-                            btns.push(("battle_stop".into(), "Skip dice roll".into(), ACT_BATTLE_STOP, 0, None));
+                            btns.push(A11yBtn {
+                                id: "battle_stop".into(),
+                                label: "Skip dice roll".into(),
+                                code: ACT_BATTLE_STOP,
+                                arg: 0,
+                                pressed: None,
+                                disabled: false,
+                            });
                         } else if !b.res.conquered && self.gs.islands[b.res.from].units >= 2 {
-                            btns.push((
-                                "attack_again".into(),
-                                "Attack Again".into(),
-                                ACT_ATTACK_AGAIN,
-                                0,
-                                None,
-                            ));
-                            btns.push(("battle_stop".into(), "Stop attack".into(), ACT_BATTLE_STOP, 0, None));
+                            btns.push(A11yBtn {
+                                id: "attack_again".into(),
+                                label: "Attack Again".into(),
+                                code: ACT_ATTACK_AGAIN,
+                                arg: 0,
+                                pressed: None,
+                                disabled: false,
+                            });
+                            btns.push(A11yBtn {
+                                id: "battle_stop".into(),
+                                label: "Stop attack".into(),
+                                code: ACT_BATTLE_STOP,
+                                arg: 0,
+                                pressed: None,
+                                disabled: false,
+                            });
                         } else {
-                            btns.push(("battle_stop".into(), "Continue".into(), ACT_BATTLE_STOP, 0, None));
+                            btns.push(A11yBtn {
+                                id: "battle_stop".into(),
+                                label: "Continue".into(),
+                                code: ACT_BATTLE_STOP,
+                                arg: 0,
+                                pressed: None,
+                                disabled: false,
+                            });
                         }
                     } else {
-                        btns.push((
-                            "next_phase".into(),
-                            self.gs.phase.next_label().into(),
-                            ACT_NEXT_PHASE,
-                            0,
-                            None,
-                        ));
-                        if self.gs.phase == Phase::Trade {
-                            for (i, g) in Good::ALL.into_iter().enumerate() {
-                                btns.push((
-                                    format!("sell_{i}"),
-                                    format!("Sell 1 {} for {} marks", g.name(), self.gs.market.sell_price(g)),
-                                    ACT_SELL,
-                                    i as i32,
-                                    None,
-                                ));
-                                btns.push((
-                                    format!("buy_{i}"),
-                                    format!("Buy 1 {} for {} marks", g.name(), self.gs.market.buy_price(g)),
-                                    ACT_BUY,
-                                    i as i32,
-                                    None,
-                                ));
-                            }
-                        } else if self.gs.phase == Phase::Conquer
-                            && self.selected.is_some_and(|s| self.gs.islands[s].owner == Some(0))
-                            && self.gs.players[0].can_raise_unit()
+                        btns.push(A11yBtn {
+                            id: "next_phase".into(),
+                            label: self.gs.phase.next_label().into(),
+                            code: ACT_NEXT_PHASE,
+                            arg: 0,
+                            pressed: None,
+                            disabled: false,
+                        });
+                        if self.gs.phase == Phase::Trade
+                            || (self.gs.phase == Phase::Conquer && self.conquer_market_open)
                         {
-                            btns.push((
-                                "raise_unit".into(),
-                                "Raise 1 unit".into(),
-                                ACT_RAISE,
-                                0,
-                                None,
-                            ));
+                            for (i, g) in Good::ALL.into_iter().enumerate() {
+                                let can_sell = self.gs.players[0].goods[g.idx()] > 0;
+                                let buy_p = self.gs.market.buy_price(g);
+                                let can_buy = self.gs.players[0].marks >= buy_p;
+                                btns.push(A11yBtn {
+                                    id: format!("sell_{i}"),
+                                    label: format!(
+                                        "Sell 1 {} for {} marks",
+                                        g.name(),
+                                        self.gs.market.sell_price(g)
+                                    ),
+                                    code: ACT_SELL,
+                                    arg: i as i32,
+                                    pressed: None,
+                                    disabled: !can_sell,
+                                });
+                                btns.push(A11yBtn {
+                                    id: format!("buy_{i}"),
+                                    label: format!("Buy 1 {} for {} marks", g.name(), buy_p),
+                                    code: ACT_BUY,
+                                    arg: i as i32,
+                                    pressed: None,
+                                    disabled: !can_buy,
+                                });
+                            }
                         }
-                        for id in 0..ISLAND_COUNT {
-                            let def = ISLANDS[id];
+                        if self.gs.phase == Phase::Conquer {
+                            let blk = self.gs.raise_block(0, self.selected);
+                            let (r_lbl, r_dis) = match blk {
+                                None => ("Raise 1 unit".to_string(), false),
+                                Some(b) => (
+                                    format!("Raise 1 unit (unavailable: {})", b.label()),
+                                    true,
+                                ),
+                            };
+                            btns.push(A11yBtn {
+                                id: "raise_unit".into(),
+                                label: r_lbl,
+                                code: ACT_RAISE,
+                                arg: 0,
+                                pressed: None,
+                                disabled: r_dis,
+                            });
+
+                            if let Some(RaiseBlock::Missing { tar, fish, timber }) = blk {
+                                let cost = self.gs.missing_buy_cost(tar, fish, timber);
+                                if self.gs.players[0].marks >= cost {
+                                    btns.push(A11yBtn {
+                                        id: "buy_missing".into(),
+                                        label: format!("Buy missing goods for {cost} marks"),
+                                        code: ACT_BUY_MISSING,
+                                        arg: 0,
+                                        pressed: None,
+                                        disabled: false,
+                                    });
+                                }
+                            }
+
+                            btns.push(A11yBtn {
+                                id: "market".into(),
+                                label: "Market".into(),
+                                code: ACT_MARKET,
+                                arg: if self.conquer_market_open { 0 } else { 1 },
+                                pressed: Some(self.conquer_market_open),
+                                disabled: false,
+                            });
+                            if self.conquer_market_open {
+                                btns.push(A11yBtn {
+                                    id: "market_close".into(),
+                                    label: "Close market".into(),
+                                    code: ACT_MARKET,
+                                    arg: 0,
+                                    pressed: None,
+                                    disabled: false,
+                                });
+                            }
+                        }
+
+                        for id in 0..self.gs.map.len() {
+                            let def = &self.gs.map.islands[id];
                             let ist = self.gs.islands[id];
                             let who = ist
                                 .owner
                                 .map(|o| self.gs.players[o as usize].name.as_str())
                                 .unwrap_or("Neutral");
-                            btns.push((
-                                format!("island_{id}"),
-                                format!("{} ({}, {} units)", def.name, who, ist.units),
-                                ACT_ISLAND,
-                                id as i32,
-                                Some(self.selected == Some(id)),
-                            ));
+                            btns.push(A11yBtn {
+                                id: format!("island_{id}"),
+                                label: format!(
+                                    "{} ({}, {})",
+                                    def.name,
+                                    who,
+                                    plural(ist.units, "unit")
+                                ),
+                                code: ACT_ISLAND,
+                                arg: id as i32,
+                                pressed: Some(self.selected == Some(id)),
+                                disabled: false,
+                            });
                         }
                     }
-                    btns.push(("help".into(), "Rules".into(), ACT_HELP, 0, None));
-                    btns.push(("mute".into(), "Mute sound".into(), ACT_MUTE, 0, Some(muted)));
+                    btns.push(A11yBtn {
+                        id: "help".into(),
+                        label: "Rules".into(),
+                        code: ACT_HELP,
+                        arg: 0,
+                        pressed: None,
+                        disabled: false,
+                    });
+                    btns.push(A11yBtn {
+                        id: "mute".into(),
+                        label: "Mute sound".into(),
+                        code: ACT_MUTE,
+                        arg: 0,
+                        pressed: Some(muted),
+                        disabled: false,
+                    });
                 }
                 Screen::Result => {
-                    btns.push(("play_again".into(), "Play Again".into(), ACT_PLAY_AGAIN, 0, None));
-                    btns.push(("to_title".into(), "Return to Title".into(), ACT_TO_TITLE, 0, None));
+                    btns.push(A11yBtn {
+                        id: "play_again".into(),
+                        label: "Play Again".into(),
+                        code: ACT_PLAY_AGAIN,
+                        arg: 0,
+                        pressed: None,
+                        disabled: false,
+                    });
+                    btns.push(A11yBtn {
+                        id: "to_title".into(),
+                        label: "Return to Title".into(),
+                        code: ACT_TO_TITLE,
+                        arg: 0,
+                        pressed: None,
+                        disabled: false,
+                    });
                 }
             }
         }
 
-        let mut sig = format!("{scr_name}|");
-        for (id, lbl, code, arg, pressed) in &btns {
-            sig.push_str(&format!("{id}:{lbl}:{code}:{arg}:{pressed:?};"));
+        let help_txt = if self.help_open {
+            Some(self.help_full_text())
+        } else {
+            None
+        };
+
+        let mut sig = format!("{scr_name}|{}|", help_txt.as_deref().unwrap_or(""));
+        for b in &btns {
+            sig.push_str(&format!(
+                "{}:{}:{}:{}:{:?}:{};",
+                b.id, b.label, b.code, b.arg, b.pressed, b.disabled
+            ));
         }
 
         let announce = self.pending_announce.take();
@@ -2654,26 +5084,71 @@ impl App {
         self.last_a11y_sig = sig;
 
         let mut json = format!("{{\"screen\":\"{scr_name}\",\"buttons\":[");
-        for (i, (id, lbl, code, arg, pressed)) in btns.iter().enumerate() {
+        for (i, b) in btns.iter().enumerate() {
             if i > 0 {
                 json.push(',');
             }
-            let pressed_field = match pressed {
+            let pressed_field = match b.pressed {
                 Some(true) => ",\"pressed\":true",
                 Some(false) => ",\"pressed\":false",
                 None => "",
             };
+            let dis_field = if b.disabled { ",\"disabled\":true" } else { "" };
             json.push_str(&format!(
-                "{{\"id\":\"{id}\",\"label\":\"{lbl}\",\"code\":{code},\"arg\":{arg}{pressed_field}}}"
+                "{{\"id\":\"{}\",\"label\":\"{}\",\"code\":{},\"arg\":{}{pressed_field}{dis_field}}}",
+                json_escape(&b.id),
+                json_escape(&b.label),
+                b.code,
+                b.arg
             ));
         }
         json.push(']');
+        if let Some(ht) = help_txt {
+            json.push_str(&format!(",\"help_text\":\"{}\"", json_escape(&ht)));
+        }
         if let Some(msg) = announce {
-            let safe = msg.replace('"', "'");
-            json.push_str(&format!(",\"announce\":\"{safe}\""));
+            json.push_str(&format!(",\"announce\":\"{}\"", json_escape(&msg)));
         }
         json.push('}');
         platform::sync(&json);
+    }
+
+    fn update_map_ease(&mut self, dt: f32) {
+        if self.screen != Screen::Game {
+            self.eased_map_h = None;
+            return;
+        }
+        let sw = screen_width();
+        let sh = screen_height();
+        let side_dock = sw >= 720.0 && sw > sh * 1.12;
+        if side_dock {
+            self.eased_map_h = None;
+            return;
+        }
+        let top_h = if sw < 620.0 {
+            88.0
+        } else if sh < 450.0 {
+            48.0
+        } else {
+            56.0
+        };
+        let target_mh = (sh - top_h - self.target_dock_h()).max(140.0);
+        if self.waves_frozen() {
+            self.eased_map_h = Some(target_mh);
+            return;
+        }
+        match self.eased_map_h {
+            None => self.eased_map_h = Some(target_mh),
+            Some(cur) => {
+                let diff = target_mh - cur;
+                if diff.abs() < 1.0 {
+                    self.eased_map_h = Some(target_mh);
+                } else {
+                    let step = diff * (dt / 0.15).min(1.0);
+                    self.eased_map_h = Some(cur + step);
+                }
+            }
+        }
     }
 
     fn frame(&mut self) {
@@ -2682,9 +5157,8 @@ impl App {
         self.ui.dpi = screen_dpi_scale().clamp(1.0, 2.5);
         self.ui.theme = Theme::for_mode(platform::dark_mode());
         self.ui.warm_fonts();
-        self.ui.buttons.clear();
+        self.ui.begin_frame();
 
-        // Decay transient timers
         for p in &mut self.popups {
             p.t -= dt;
         }
@@ -2703,21 +5177,35 @@ impl App {
         if self.hint_t > 0.0 {
             self.hint_t = (self.hint_t - dt).max(0.0);
         }
+        if self.zoom_settle_t > 0.0 {
+            self.zoom_settle_t -= dt;
+            if self.zoom_settle_t <= 0.0 {
+                self.terrain_zoom_bucket = self.view.zoom_bucket();
+            }
+        }
 
         self.process_debug_cmds();
         self.process_a11y_actions();
+        self.update_map_ease(dt);
         self.update_pointer();
         self.handle_keyboard();
         self.poll_map_tap();
         self.update_ai(dt);
+        self.update_map_ease(0.0);
 
-        clear_background(self.ui.theme.sea_deep);
+        clear_background(self.ui.theme.sea_deep_top);
 
         let pre_draw_key = self.ui_state_key();
+        let modal_p = self.help_open.then(|| {
+            std::mem::take(&mut self.ui.p)
+        });
         match self.screen {
             Screen::Title => self.draw_title(),
             Screen::Game => self.draw_game(),
             Screen::Result => self.draw_result(),
+        }
+        if let Some(mp) = modal_p {
+            self.ui.p = mp;
         }
         self.draw_help_overlay();
         if self.ui.p.released {
@@ -2729,10 +5217,23 @@ impl App {
     }
 }
 
+fn json_escape(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for c in s.chars() {
+        match c {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\n' => out.push(' '),
+            '\r' => {}
+            _ => out.push(c),
+        }
+    }
+    out
+}
+
 #[macroquad::main(window_conf)]
 async fn main() {
     let mut app = App::new();
-    // Draw one pre-warmed frame before hiding the HTML loader.
     app.frame();
     platform::ready();
     next_frame().await;

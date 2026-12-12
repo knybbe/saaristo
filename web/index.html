@@ -25,7 +25,7 @@
   --primary-hover:201 96% 23%;
   --secondary:221 83.2% 53.3%;
   --border:212 76.3% 88.4%;
-  --sea-bg:#c7dff2;
+  --sea-bg:#5e9cc4;
 }
 @media (prefers-color-scheme:dark){
   :root{
@@ -39,11 +39,11 @@
     --primary-hover:199 95.5% 73.9%;
     --secondary:213 93.9% 67.8%;
     --border:214 52% 24.5%;
-    --sea-bg:#08182b;
+    --sea-bg:#091d30;
   }
 }
 html,body{margin:0;height:100%;background:var(--sea-bg);color:hsl(var(--foreground));overflow:hidden;
-  overscroll-behavior:none;touch-action:none;-webkit-user-select:none;user-select:none;
+  overscroll-behavior:none;-webkit-user-select:none;user-select:none;
   -webkit-tap-highlight-color:transparent;
   font:16px/1.45 system-ui,-apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,sans-serif}
 #wrap{position:fixed;inset:0;box-sizing:border-box;background:var(--sea-bg);
@@ -60,7 +60,7 @@ html,body{margin:0;height:100%;background:var(--sea-bg);color:hsl(var(--foregrou
   box-shadow:0 12px 32px hsl(var(--foreground) / 0.08)}
 .card-body{display:flex;flex-direction:column;align-items:center;gap:10px}
 .title-row{display:flex;align-items:center;justify-content:center;flex-wrap:wrap;gap:8px 10px}
-h1{margin:0;font-size:clamp(22px,6vw,30px);font-weight:600;letter-spacing:-0.015em;line-height:1.15;color:hsl(var(--foreground))}
+h1{margin:0;font-size:clamp(22px,6vw,30px);font-weight:600;letter-spacing:-0.015em;line-height:1.15;color:hsl(var(--foreground));text-wrap:balance}
 .pill{display:inline-flex;align-items:center;padding:3px 10px;border-radius:9999px;
   background:hsl(var(--primary));color:hsl(var(--primary-foreground));
   font-size:11px;font-weight:600;letter-spacing:.08em;text-transform:uppercase;line-height:1.2}
@@ -97,8 +97,9 @@ h1{margin:0;font-size:clamp(22px,6vw,30px);font-weight:600;letter-spacing:-0.015
 </head>
 <body>
 <main id="wrap">
-  <canvas id="glcanvas" tabindex="0" role="application" aria-label="Saaristo: turn-based archipelago strategy game. Tap or click islands and phase buttons, or use Tab to navigate controls, Arrow keys and Enter to select islands, N for next phase, R to raise a unit, Space to skip AI turns, H for rules, M to mute, and Escape to cancel."></canvas>
+  <canvas id="glcanvas" tabindex="0" role="application" aria-label="Saaristo: turn-based archipelago strategy game. Tap or click islands and phase buttons, pinch or wheel to zoom, or use Tab to navigate controls, Arrow keys and Enter to select islands, N for next phase, R to raise a unit, T for market, S for standings, +/-/0 to zoom, Space to skip AI turns, H for rules, M to mute, and Escape to cancel."></canvas>
   <nav id="a11y-controls" class="a11y-layer" aria-label="Game controls"></nav>
+  <div id="help-text" class="sr-only"></div>
   <div id="load">
     <div class="card">
       <div class="crest" aria-hidden="true"><div class="pines"></div><div class="sail"></div><div class="skerry"></div></div>
@@ -118,13 +119,19 @@ h1{margin:0;font-size:clamp(22px,6vw,30px);font-weight:600;letter-spacing:-0.015
   var wrapEl = document.getElementById("wrap");
   var msg = document.getElementById("msg"), errBox = document.getElementById("err"), loadEl = document.getElementById("load");
   var liveEl = document.getElementById("live"), a11yEl = document.getElementById("a11y-controls");
+  var helpTextEl = document.getElementById("help-text");
   var liveTimer = 0;
 
-  // Track prefers-color-scheme including dynamic runtime changes.
   var darkMql = window.matchMedia ? window.matchMedia("(prefers-color-scheme: dark)") : null;
   var isDark = darkMql ? !!darkMql.matches : true;
   if (darkMql && typeof darkMql.addEventListener === "function") {
     darkMql.addEventListener("change", function(e){ isDark = !!e.matches; });
+  }
+
+  var reduceMql = window.matchMedia ? window.matchMedia("(prefers-reduced-motion: reduce)") : null;
+  var isReducedMotion = reduceMql ? !!reduceMql.matches : false;
+  if (reduceMql && typeof reduceMql.addEventListener === "function") {
+    reduceMql.addEventListener("change", function(e){ isReducedMotion = !!e.matches; });
   }
 
   function announceLive(text){
@@ -145,6 +152,7 @@ h1{margin:0;font-size:clamp(22px,6vw,30px);font-weight:600;letter-spacing:-0.015
     var active = a11yEl.contains(document.activeElement) ? document.activeElement : null;
     var activeId = active ? active.dataset.id : null;
     a11yEl.dataset.screen = data.screen || "";
+    if (helpTextEl) helpTextEl.textContent = data.help_text || "";
     var frag = document.createDocumentFragment();
     var refocus = null;
     var list = Array.isArray(data.buttons) ? data.buttons : [];
@@ -159,12 +167,17 @@ h1{margin:0;font-size:clamp(22px,6vw,30px);font-weight:600;letter-spacing:-0.015
         if (typeof item.pressed === "boolean") {
           btn.setAttribute("aria-pressed", item.pressed ? "true" : "false");
         }
+        if (item.disabled) {
+          btn.disabled = true;
+          btn.setAttribute("aria-disabled", "true");
+        }
         btn.addEventListener("click", function(){
+          if (item.disabled) return;
           if (typeof wasm_exports !== "undefined" && wasm_exports && typeof wasm_exports.saaristo_action === "function") {
             wasm_exports.saaristo_action(item.code, item.arg || 0);
           }
         });
-        if (activeId && item.id === activeId) {
+        if (activeId && item.id === activeId && !item.disabled) {
           refocus = btn;
         }
         frag.appendChild(btn);
@@ -187,11 +200,21 @@ h1{margin:0;font-size:clamp(22px,6vw,30px);font-weight:600;letter-spacing:-0.015
 
   var params = new URLSearchParams(location.search);
   if (params.get("debug") === "1") {
+    var mapIdx = { turku: 0, aland: 1, helsinki: 2, kvarken: 3, random: 4 };
     window.__saaristo_debug = {
       setAutoplay: function(on){ if (window.wasm_exports) wasm_exports.saaristo_debug_cmd(1, on ? 1 : 0); },
       setFastAi: function(on){ if (window.wasm_exports) wasm_exports.saaristo_debug_cmd(2, on ? 1 : 0); },
       setPassiveHuman: function(on){ if (window.wasm_exports) wasm_exports.saaristo_debug_cmd(3, on ? 1 : 0); },
-      setSeed: function(seed){ if (window.wasm_exports) wasm_exports.saaristo_debug_cmd(4, seed|0); }
+      setSeed: function(seed){ if (window.wasm_exports) wasm_exports.saaristo_debug_cmd(4, seed|0); },
+      fastForward: function(n){ if (window.wasm_exports) wasm_exports.saaristo_debug_cmd(5, n|0); },
+      setMap: function(key, seed){
+        if (!window.wasm_exports) return;
+        if (typeof seed === "number") wasm_exports.saaristo_debug_cmd(8, seed|0);
+        var idx = mapIdx[String(key || "").toLowerCase()];
+        wasm_exports.saaristo_debug_cmd(6, typeof idx === "number" ? idx : 0);
+      },
+      clearSave: function(){ try { localStorage.removeItem("saaristo-save-v2"); } catch (e) {} },
+      freezeWaves: function(on){ if (window.wasm_exports) wasm_exports.saaristo_debug_cmd(7, on ? 1 : 0); }
     };
   }
 
@@ -226,7 +249,6 @@ h1{margin:0;font-size:clamp(22px,6vw,30px);font-weight:600;letter-spacing:-0.015
   var canvas = document.getElementById("glcanvas");
   canvas.addEventListener("pointerdown", function(){ canvas.focus(); });
   wrapEl.addEventListener("keydown", function(e){ if (e.key === "Tab") e.stopPropagation(); }, true);
-  document.addEventListener("gesturestart", function(e){ e.preventDefault(); });
 
   function script(src){
     return new Promise(function(res, rej){
@@ -262,10 +284,11 @@ h1{margin:0;font-size:clamp(22px,6vw,30px);font-weight:600;letter-spacing:-0.015
     function str(p, l){ return UTF8ToString(p, l); }
     miniquad_add_plugin({
       name: "saaristo",
-      version: 1,
+      version: 2,
       register_plugin: function(io){
         io.env.saaristo_log = function(p, l){ console.log(str(p, l)); };
         io.env.saaristo_store_set = function(kp, kl, vp, vl){ try { localStorage.setItem(str(kp, kl), str(vp, vl)); } catch (e) {} };
+        io.env.saaristo_store_remove = function(kp, kl){ try { localStorage.removeItem(str(kp, kl)); } catch (e) {} };
         io.env.saaristo_store_get = function(kp, kl, buf, len){
           var v = null;
           try { v = localStorage.getItem(str(kp, kl)); } catch (e) {}
@@ -292,6 +315,7 @@ h1{margin:0;font-size:clamp(22px,6vw,30px);font-weight:600;letter-spacing:-0.015
         };
         io.env.saaristo_sync = function(p, l){ saaristo_sync(str(p, l)); };
         io.env.saaristo_dark_mode = function(){ return isDark ? 1 : 0; };
+        io.env.saaristo_reduced_motion = function(){ return isReducedMotion ? 1 : 0; };
         io.env.saaristo_ready = function(){
           ready = true;
           loadEl.classList.add("done");
