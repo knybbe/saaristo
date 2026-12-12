@@ -1,0 +1,13 @@
+{
+  "name": "saaristo-e2e",
+  "private": true,
+  "type": "module",
+  "description": "Playwright screenshot matrix, gameplay session, AI pacing, and accessibility e2e tests for Saaristo",
+  "scripts": {
+    "test": "node run.mjs"
+  },
+  "devDependencies": {
+    "@axe-core/playwright": "^4.14.1",
+    "playwright": "1.66.0"
+  }
+}

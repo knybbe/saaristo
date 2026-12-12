@@ -1,0 +1,42 @@
+# Saaristo: status (prototype v0.1.0, Preview)
+
+_Updated 2026-12-12._
+
+## What's done
+
+- **Core Game (`src/sim.rs`, `src/map.rs`, `src/ai.rs`)**:
+  - 16 stylized Finnish archipelago islands (`Iniö`, `Kustavi`, `Velkua`, `Rymättylä`, `Houtskär`, `Korpo`, `Nauvo`, `Pargas`, `Kökar`, `Nötö`, `Gullkrona`, `Kimito`, `Utö`, `Jurmo`, `Rosala`, `Hiittinen`) connected by a planar sea-lane graph.
+  - Pure, serializable, deterministic `GameState` (`Action` enum applied by `GameState::apply`, SplitMix64 seeded RNG, `PlayerKind::{Human, Ai, Remote}` seat roster, round-trip `serialize()` / `deserialize()`).
+  - 3-phase turn loop (`Produce` -> `Trade` -> `Conquer`) with big thumb-reachable phase progression buttons (`Next: Trade`, `Next: Conquer`, `End Turn`).
+  - Shared dynamic M.U.L.E.-style market for **Tar**, **Fish**, and **Timber** vs **Marks**: buying raises price, selling lowers price (1-mark spread prevents zero-risk arbitrage), AI trades shift prices, trend triangles show intra-round direction, and prices drift 1 step toward equilibrium each round.
+  - Conquer phase: spend `1 Tar + 1 Fish + 1 Timber` to raise `+1 Unit` on an owned island; tap owned island then adjacent enemy/neutral island to resolve Risk-style dice (up to 3 attacker vs up to 2 defender dice, ties to defender) with big graphical pipped dice, skippable roll animation, and `Attack Again` / `Stop` controls; tap adjacent owned island to reposition units.
+  - Win by **Domination** (`>= 70%` = 12/16 islands) or **Most Wealth** after 12 rounds; lose immediately on elimination or when out-earned after Round 12.
+  - Competent, fast AI with two difficulty levels (`Easy` and `Normal`), BFS front-distance unit marshaling, late-round wealth preservation, `< 1.2 s` normal turn duration, and instant `Skip AI` (`Space` / button).
+- **Art, Responsive Layout & Theme (`src/render.rs`, `src/ui.rs`, `web/index.html`)**:
+  - Nordic sea-chart palette in both **Light** and **Dark** modes following `prefers-color-scheme` dynamically (Yearly Labs page chrome + matching canvas light/dark palettes).
+  - Color-blind distinguishable seats: distinct hues + single-letter owner badges (`Y`, `K`, `S`, `O`) paired with unit counts (`Y·4`) + geometric coastline patterns (double ring, diagonal ticks, coastal dots, cardinal bars).
+  - Disjoint responsive regions (`top_rect`, `map_rect`, `dock_rect`) across portrait phones (`360×780`, `412×915`), short landscape phones (`844×390`, right-hand dock), tablets (`820×1180`), and desktop (`1440×900`, right-hand dock) so HUD and market panels never cover islands or overlap each other.
+  - Pre-warmed fixed glyph atlas (`[16, 24, 36, 56]`) and vector icons/dice so WebGL never reallocates or deletes font textures mid-session.
+- **Accessibility & Persistence**:
+  - Visually hidden `<nav id="a11y-controls">` button layer synced from Rust, with `aria-pressed` on toggle buttons (`1/2/3 AI`, `Easy/Normal`, `Mute sound`), `aria-live="polite"` phase/outcome announcements, and visible canvas keyboard focus rings.
+  - Best victory record and mute state persisted in `localStorage` (`saaristo-best-v1`, `saaristo-muted-v1`).
+- **Audio (`src/audio.rs`)**:
+  - Runtime-synthesised PCM WAV effects (UI click, coin chime, boat build, dice clatter, conquest horn, victory/defeat stingers), decoded after first user gesture.
+
+## Sizes
+
+- Release WASM (`opt-level = "z"`, LTO, strip): **471,026 bytes raw (~460.0 KB), 182,745 bytes gzip (~178.5 KB)**.
+- `mq_js_bundle.js`: 37,407 bytes.
+
+## Tests
+
+- `cargo test`: 10/10 passing (production, market price movement & drift, fixed-seed dice determinism, conquest & garrison transfer, domination victory, wealth win/loss at round N, AI turn termination across 60 seeds/difficulties, full 4-AI match termination + serialization round-trip, autoplay domination & passive human loss).
+- `tests/e2e/run.mjs`: Playwright suites (`a11y`, `session`, `shots` across 5 viewports × light/dark × 8 screens = 80 screenshots).
+
+## Known weaknesses
+
+- Single archipelago map topology in v0.1.0 (starting stockpiles and dice are seeded, while the 16 island positions and resource types are fixed).
+- Market uses deterministic 1-mark supply steps and end-of-round drift without random M.U.L.E. colony events (storms, tar fires, bumper catches) yet.
+- Unit movement repositions 1 unit per tap between adjacent owned islands rather than offering a multi-unit slider for large stacks.
+- In-canvas typography uses macroquad's built-in bitmap font with vector badges rather than a custom Nordic display typeface.
+- Online multiplayer (`PlayerKind::Remote`) is intentionally unimplemented in v0.1.0, though `GameState` and `Action` are pure, deterministic, and serializable.

@@ -1,0 +1,172 @@
+//! Platform bridge: console logging, localStorage, URL query params,
+//! prefers-color-scheme, accessibility DOM sync, and debug-only hooks.
+
+#[cfg(target_arch = "wasm32")]
+mod imp {
+    use std::sync::Mutex;
+
+    static PENDING_ACTIONS: Mutex<Vec<(i32, i32)>> = Mutex::new(Vec::new());
+    static PENDING_DEBUG: Mutex<Vec<(i32, i32)>> = Mutex::new(Vec::new());
+    static FOCUS: Mutex<(i32, i32)> = Mutex::new((0, 0));
+
+    #[no_mangle]
+    pub extern "C" fn saaristo_action(code: i32, arg: i32) {
+        if let Ok(mut q) = PENDING_ACTIONS.lock() {
+            q.push((code, arg));
+        }
+    }
+
+    #[no_mangle]
+    pub extern "C" fn saaristo_focus(code: i32, arg: i32) {
+        if let Ok(mut f) = FOCUS.lock() {
+            *f = (code, arg);
+        }
+    }
+
+    #[no_mangle]
+    pub extern "C" fn saaristo_debug_cmd(cmd: i32, arg: i32) {
+        if let Ok(mut q) = PENDING_DEBUG.lock() {
+            q.push((cmd, arg));
+        }
+    }
+
+    #[no_mangle]
+    pub extern "C" fn saaristo_crate_version() -> u32 {
+        1
+    }
+
+    pub fn focused() -> Option<(i32, i32)> {
+        FOCUS.lock().ok().map(|f| *f).filter(|f| f.0 != 0)
+    }
+
+    pub fn take_actions() -> Vec<(i32, i32)> {
+        PENDING_ACTIONS
+            .lock()
+            .map(|mut q| std::mem::take(&mut *q))
+            .unwrap_or_default()
+    }
+
+    pub fn take_debug_cmds() -> Vec<(i32, i32)> {
+        PENDING_DEBUG
+            .lock()
+            .map(|mut q| std::mem::take(&mut *q))
+            .unwrap_or_default()
+    }
+
+    #[link(wasm_import_module = "env")]
+    extern "C" {
+        fn saaristo_log(ptr: *const u8, len: u32);
+        fn saaristo_store_set(kptr: *const u8, klen: u32, vptr: *const u8, vlen: u32);
+        fn saaristo_store_get(kptr: *const u8, klen: u32, buf: *mut u8, buf_len: u32) -> i32;
+        fn saaristo_query_int(kptr: *const u8, klen: u32) -> i32;
+        fn saaristo_query_str(kptr: *const u8, klen: u32, buf: *mut u8, buf_len: u32) -> i32;
+        fn saaristo_ready();
+        fn saaristo_sync(ptr: *const u8, len: u32);
+        fn saaristo_dark_mode() -> i32;
+    }
+
+    pub fn log(s: &str) {
+        unsafe { saaristo_log(s.as_ptr(), s.len() as u32) }
+    }
+
+    pub fn store_set(key: &str, val: &str) {
+        unsafe { saaristo_store_set(key.as_ptr(), key.len() as u32, val.as_ptr(), val.len() as u32) }
+    }
+
+    pub fn store_get(key: &str) -> Option<String> {
+        let mut buf = vec![0u8; 256];
+        let n = unsafe { saaristo_store_get(key.as_ptr(), key.len() as u32, buf.as_mut_ptr(), buf.len() as u32) };
+        if n < 0 {
+            return None;
+        }
+        buf.truncate(n as usize);
+        String::from_utf8(buf).ok()
+    }
+
+    pub fn query_int(key: &str) -> Option<i32> {
+        let v = unsafe { saaristo_query_int(key.as_ptr(), key.len() as u32) };
+        (v >= 0).then_some(v)
+    }
+
+    pub fn query_str(key: &str) -> Option<String> {
+        let mut buf = vec![0u8; 128];
+        let n = unsafe { saaristo_query_str(key.as_ptr(), key.len() as u32, buf.as_mut_ptr(), buf.len() as u32) };
+        if n < 0 {
+            return None;
+        }
+        buf.truncate(n as usize);
+        String::from_utf8(buf).ok()
+    }
+
+    pub fn ready() {
+        unsafe { saaristo_ready() }
+    }
+
+    pub fn sync(json: &str) {
+        unsafe { saaristo_sync(json.as_ptr(), json.len() as u32) }
+    }
+
+    pub fn dark_mode() -> bool {
+        unsafe { saaristo_dark_mode() != 0 }
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+mod imp {
+    use std::path::PathBuf;
+
+    fn store_path(key: &str) -> PathBuf {
+        let base = std::env::var_os("XDG_DATA_HOME")
+            .map(PathBuf::from)
+            .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".local/share")))
+            .unwrap_or_else(std::env::temp_dir);
+        base.join("saaristo").join(format!("{key}.txt"))
+    }
+
+    pub fn log(s: &str) {
+        println!("{s}");
+    }
+
+    pub fn store_set(key: &str, val: &str) {
+        let p = store_path(key);
+        if let Some(dir) = p.parent() {
+            let _ = std::fs::create_dir_all(dir);
+        }
+        let _ = std::fs::write(p, val);
+    }
+
+    pub fn store_get(key: &str) -> Option<String> {
+        std::fs::read_to_string(store_path(key)).ok()
+    }
+
+    pub fn query_int(key: &str) -> Option<i32> {
+        std::env::var(format!("SAARISTO_{}", key.to_uppercase()))
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .filter(|v: &i32| *v >= 0)
+    }
+
+    pub fn query_str(key: &str) -> Option<String> {
+        std::env::var(format!("SAARISTO_{}", key.to_uppercase())).ok()
+    }
+
+    pub fn ready() {}
+    pub fn sync(_json: &str) {}
+    pub fn take_actions() -> Vec<(i32, i32)> {
+        Vec::new()
+    }
+    pub fn take_debug_cmds() -> Vec<(i32, i32)> {
+        Vec::new()
+    }
+    pub fn focused() -> Option<(i32, i32)> {
+        None
+    }
+    pub fn dark_mode() -> bool {
+        true
+    }
+}
+
+pub use imp::{
+    dark_mode, focused, log, query_int, query_str, ready, store_get, store_set, sync, take_actions,
+    take_debug_cmds,
+};
