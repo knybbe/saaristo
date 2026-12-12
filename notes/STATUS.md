@@ -1,3 +1,19 @@
+# Saaristo: status (v0.2.0, Preview)
+
+_Updated 2026-12-12._
+
+## v0.2.0 (cf68061): archipelago rework
+
+- Procedural archipelago art (src/terrain.rs): noisy island coastlines, shallows and beach rims, granite skerries, pines, red cottages, depth-shaded animated water, dashed sea lanes; static terrain cached in a render target.
+- Island sizes Skerry / Small / Medium / Large: production 1/1/2/3, max units 4/6/9/12, Large +1 defender top die, Skerry re-rolls 1s.
+- Maps (src/maps.rs): Turku 16, Aland 18, Helsinki-Porvoo 14, Kvarken 20, seeded Random 12-22; difficulties Easy / Normal / Hard / Expert; both chosen on setup and saved in localStorage.
+- Readable text (min 14 px, backing plates, label collision avoidance), save/resume (v2 format), pinch/wheel zoom and pan, trade during Conquer, clearer button labels, plural fix, QAborg P2/P3/P4 items.
+- WASM gzip about 249 KB (budget 266,240 B). cargo test 45/45, clippy clean (native + wasm32).
+- Live gate (Playwright on https://knybbe.github.io/saaristo/): a11y, session, setup, resume, qa and shots (145 screenshots) pass. readability suite fails only E-V2 (wave animation diff 9.5% vs 8% limit) on the box's software renderer; passed on knymacbookpro. The check is frame-count based and too tight for slow renderers.
+
+---
+
+# Earlier: v0.1.0 notes
 # Saaristo: status (prototype v0.1.0, Preview)
 
 _Updated 2026-12-12._
