@@ -331,6 +331,26 @@ impl GameState {
         (ISLAND_COUNT * 7).div_ceil(10)
     }
 
+    /// Human-readable outcome reason describing the true victory condition.
+    pub fn outcome_reason_text(&self, outcome: MatchOutcome) -> String {
+        match outcome.reason {
+            WinReason::Domination => {
+                let held = self.owned_count(outcome.winner);
+                let all_rivals_eliminated = self
+                    .players
+                    .iter()
+                    .filter(|p| p.id != outcome.winner)
+                    .all(|p| p.eliminated && self.owned_count(p.id) == 0);
+                if all_rivals_eliminated {
+                    "Domination (all rivals eliminated)".to_string()
+                } else {
+                    format!("Domination (holds {held} of {ISLAND_COUNT} islands)")
+                }
+            }
+            other => other.label().to_string(),
+        }
+    }
+
     /// Wealth = marks + goods at current market buy price + owned island size * ISLAND_VALUE_PER_SIZE.
     pub fn wealth(&self, player_id: u8) -> i32 {
         let Some(p) = self.players.get(player_id as usize) else { return 0 };
@@ -1038,6 +1058,38 @@ mod tests {
             }
         }
         assert_ne!(gs.outcome.unwrap().winner, 0, "passive human must lose against 3 Normal AIs");
+    }
+
+    #[test]
+    fn test_outcome_reason_text_domination_variants() {
+        let (mut gs, _) = GameState::new(10, 1, AiDifficulty::Easy, 12);
+        let outcome = MatchOutcome {
+            winner: 0,
+            reason: WinReason::Domination,
+        };
+
+        // 1. Rival still holds islands (even if winner holds 10 or 12 islands) -> exact island count.
+        gs.islands[..10].fill(IslandState { owner: Some(0), units: 2 });
+        gs.islands[10..].fill(IslandState { owner: Some(1), units: 1 });
+        gs.players[1].eliminated = false;
+        assert_eq!(
+            gs.outcome_reason_text(outcome),
+            "Domination (holds 10 of 16 islands)"
+        );
+
+        gs.islands[..12].fill(IslandState { owner: Some(0), units: 2 });
+        assert_eq!(
+            gs.outcome_reason_text(outcome),
+            "Domination (holds 12 of 16 islands)"
+        );
+
+        // 2. All rivals eliminated (0 islands and marked eliminated) -> "all rivals eliminated".
+        gs.islands[12..].fill(IslandState { owner: None, units: 1 });
+        gs.players[1].eliminated = true;
+        assert_eq!(
+            gs.outcome_reason_text(outcome),
+            "Domination (all rivals eliminated)"
+        );
     }
 }
 

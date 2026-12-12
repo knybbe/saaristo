@@ -18,17 +18,21 @@ pub struct Layout {
 impl Layout {
     pub fn compute(sw: f32, sh: f32, _tall_bottom_dock: bool) -> Self {
         let side_dock = sw >= 720.0 && sw > sh * 1.12;
+        let wide_desk = sw >= 1100.0 && sh >= 700.0;
         let top_h = if sw < 620.0 {
             76.0
         } else if sh < 450.0 {
             48.0
+        } else if wide_desk {
+            56.0
         } else {
             54.0
         };
         let top_rect = Rect::new(0.0, 0.0, sw, top_h);
 
         let (dock_rect, map_rect) = if side_dock {
-            let dw = (sw * 0.33).clamp(272.0, 364.0).round();
+            let max_dw = if wide_desk { 420.0 } else { 364.0 };
+            let dw = (sw * 0.33).clamp(272.0, max_dw).round();
             let dr = Rect::new(sw - dw, top_h, dw, (sh - top_h).max(100.0));
             let mr = Rect::new(0.0, top_h, (sw - dw).max(200.0), (sh - top_h).max(100.0));
             (dr, mr)
@@ -231,8 +235,9 @@ pub fn draw_map(ui: &mut Ui, layout: &Layout, st: &MapDrawState) {
 
     // 4. Stylized islands, color-blind patterns, resource icons, unit shields, and name plates.
     let compact = layout.chart_rect.h < 380.0 || layout.chart_rect.w < 400.0;
-    let name_size = if compact { 12.5 } else { 14.0 };
-    let unit_size = if compact { 13.5 } else { 15.0 };
+    let large_chart = layout.chart_rect.w >= 720.0 && layout.chart_rect.h >= 600.0;
+    let name_size = if compact { 12.5 } else if large_chart { 16.0 } else { 14.0 };
+    let unit_size = if compact { 13.5 } else if large_chart { 16.0 } else { 15.0 };
 
     for id in 0..ISLAND_COUNT {
         let def = ISLANDS[id];
@@ -272,8 +277,8 @@ pub fn draw_map(ui: &mut Ui, layout: &Layout, st: &MapDrawState) {
         }
 
         // Top-right resource + yield mini-chip (+1 / +2 / +3).
-        let chip_w = if compact { 27.0 } else { 31.0 };
-        let chip_h = if compact { 15.0 } else { 17.0 };
+        let chip_w = if compact { 27.0 } else if large_chart { 36.0 } else { 31.0 };
+        let chip_h = if compact { 15.0 } else if large_chart { 19.0 } else { 17.0 };
         let chip_x = (c.x + r * 0.22).round();
         let chip_y = (c.y - r - chip_h * 0.48).round();
         draw_rectangle(chip_x, chip_y, chip_w, chip_h, theme.panel);
@@ -283,7 +288,7 @@ pub fn draw_map(ui: &mut Ui, layout: &Layout, st: &MapDrawState) {
             &format!("+{}", def.size),
             chip_x + chip_w - 3.0,
             chip_y + chip_h * 0.5,
-            if compact { 11.5 } else { 12.5 },
+            if compact { 11.5 } else if large_chart { 16.0 } else { 12.5 },
             theme.ink,
             Align::Right,
         );
@@ -343,9 +348,9 @@ pub fn draw_map(ui: &mut Ui, layout: &Layout, st: &MapDrawState) {
         };
         let px = (c.x - r * 0.28).clamp(mr.x + 36.0, mr.right() - 36.0);
         let label = format!("+{} {}", pop.amount, pop.good.name());
-        let pop_sz = if compact { 12.0 } else { 14.0 };
+        let pop_sz = if compact { 12.0 } else if large_chart { 16.0 } else { 14.0 };
         let lw = ui.text_size(&label, pop_sz).x + 10.0;
-        let lh = if compact { 17.0 } else { 20.0 };
+        let lh = if compact { 17.0 } else if large_chart { 22.0 } else { 20.0 };
         let bg = Color::new(theme.panel.r, theme.panel.g, theme.panel.b, 0.94 * alpha);
         draw_rectangle(px - lw * 0.5, py - lh * 0.5, lw, lh, bg);
         draw_rectangle_lines(

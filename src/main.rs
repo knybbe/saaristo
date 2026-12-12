@@ -426,6 +426,10 @@ impl App {
         Layout::compute(screen_width(), screen_height(), tall)
     }
 
+    fn is_desktop_wide(&self) -> bool {
+        screen_width() >= 1050.0 && screen_height() >= 650.0
+    }
+
     fn show_hint(&mut self, msg: impl Into<String>) {
         self.hint_msg = msg.into();
         self.hint_t = 3.2;
@@ -562,23 +566,19 @@ impl App {
         }
         self.battle = None;
         self.screen = Screen::Result;
+        let reason_txt = self.gs.outcome_reason_text(outcome);
         if outcome.winner == 0 {
             let w = self.gs.wealth(0);
             self.new_best = self.best.record_win(w, self.gs.round, outcome.reason);
             self.audio.play(Sfx::Win);
             self.pending_announce = Some(format!(
-                "Victory! You won by {} with {} marks wealth.",
-                outcome.reason.label(),
-                w
+                "Victory! You won by {reason_txt} with {w} marks wealth."
             ));
         } else {
             self.new_best = false;
             self.audio.play(Sfx::Lose);
             let wname = &self.gs.players[outcome.winner as usize].name;
-            self.pending_announce = Some(format!(
-                "Defeat. {wname} won by {}.",
-                outcome.reason.label()
-            ));
+            self.pending_announce = Some(format!("Defeat. {wname} won by {reason_txt}."));
         }
         self.log_state();
         let layout = self.current_layout();
@@ -1310,14 +1310,19 @@ impl App {
         draw_rectangle(0.0, 0.0, sw, sh, veil);
 
         let short = sh < 460.0;
+        let desk = self.is_desktop_wide();
         let cw = if short {
             (sw - 32.0).min(520.0)
+        } else if desk {
+            (sw - 28.0).min(468.0)
         } else {
             (sw - 28.0).min(410.0)
         };
         let has_best = self.best.wins > 0;
         let ch: f32 = (if short {
             if has_best { 306.0f32 } else { 286.0f32 }
+        } else if desk {
+            if has_best { 426.0f32 } else { 394.0f32 }
         } else if has_best {
             390.0f32
         } else {
@@ -1329,34 +1334,38 @@ impl App {
         let card = Rect::new(cx, cy, cw, ch);
         self.ui.panel(card);
 
-        let pad = if short { 16.0 } else { 20.0 };
+        let pad = if short { 16.0 } else if desk { 22.0 } else { 20.0 };
         let ix = card.x + pad;
         let iw = card.w - pad * 2.0;
-        let mut y = card.y + if short { 24.0 } else { 32.0 };
+        let mut y = card.y + if short { 24.0 } else if desk { 34.0 } else { 32.0 };
 
         // Title + PREVIEW pill
         let title_sz = if short { 26.0 } else { 32.0 };
+        let pill_sz = if desk { 16.0 } else { 11.5 };
         let tw = self.ui.text_size("SAARISTO", title_sz).x;
-        let total_tw = tw + 10.0 + 68.0;
+        let pw = self.ui.text_size("PREVIEW", pill_sz).x + pill_sz * 1.3;
+        let total_tw = tw + 10.0 + pw;
         let tx = card.x + (card.w - total_tw) * 0.5;
         self.ui.text("SAARISTO", tx, y, title_sz, self.ui.theme.ink, Align::Left);
-        self.ui.pill("PREVIEW", tx + tw + 10.0, y, 11.5, Align::Left);
-        y += if short { 22.0 } else { 28.0 };
+        self.ui.pill("PREVIEW", tx + tw + 10.0, y, pill_sz, Align::Left);
+        y += if short { 22.0 } else if desk { 30.0 } else { 28.0 };
 
         self.ui.text_fit(
             "Risk meets M.U.L.E. in the Finnish archipelago",
             card.x + card.w * 0.5,
             y,
-            if short { 13.5 } else { 15.0 },
+            if short { 13.5 } else if desk { 18.0 } else { 15.0 },
             iw,
             self.ui.theme.ink_dim,
             Align::Center,
         );
-        y += if short { 22.0 } else { 30.0 };
+        y += if short { 22.0 } else if desk { 32.0 } else { 30.0 };
 
         // Opponents selector (1 AI / 2 AI / 3 AI) — all >= 44 px tall!
-        self.ui.text("Opponents", ix, y, 13.5, self.ui.theme.ink_dim, Align::Left);
-        y += 12.0;
+        let lbl_sz = if desk { 18.0 } else { 13.5 };
+        let lbl_step = if desk { 16.0 } else { 12.0 };
+        self.ui.text("Opponents", ix, y, lbl_sz, self.ui.theme.ink_dim, Align::Left);
+        y += lbl_step;
         let gap = 8.0;
         let bw3 = ((iw - gap * 2.0) / 3.0).floor();
         let bh = 44.0;
@@ -1369,11 +1378,11 @@ impl App {
                 self.log_state();
             }
         }
-        y += bh + if short { 10.0 } else { 16.0 };
+        y += bh + if short { 10.0 } else if desk { 18.0 } else { 16.0 };
 
         // Difficulty selector (Easy / Normal) — >= 44 px tall!
-        self.ui.text("AI Difficulty", ix, y, 13.5, self.ui.theme.ink_dim, Align::Left);
-        y += 12.0;
+        self.ui.text("AI Difficulty", ix, y, lbl_sz, self.ui.theme.ink_dim, Align::Left);
+        y += lbl_step;
         let bw2 = ((iw - gap) * 0.5).floor();
         let diffs = [
             (0, AiDifficulty::Easy, "Easy"),
@@ -1448,8 +1457,8 @@ impl App {
             self.ui.text_fit(
                 &rec,
                 card.x + card.w * 0.5,
-                y.min(card.bottom() - 12.0),
-                12.5,
+                y.min(card.bottom() - if desk { 16.0 } else { 12.0 }),
+                if desk { 16.0 } else { 12.5 },
                 iw,
                 self.ui.theme.gold,
                 Align::Center,
@@ -1457,12 +1466,14 @@ impl App {
         }
 
         // Bottom-left version badge ("v0.1.0 · <sha>")
+        let ver_sz = if desk { 16.0 } else { 12.5 };
+        let ver_h = if desk { 24.0 } else { 20.0 };
         let ver = format!("v{VERSION} · {GIT_SHA}");
-        let vw = self.ui.text_size(&ver, 12.5).x + 12.0;
+        let vw = self.ui.text_size(&ver, ver_sz).x + 14.0;
         let vx = 10.0;
         let vy = sh - 24.0;
-        draw_rectangle(vx - 4.0, vy - 10.0, vw, 20.0, self.ui.theme.panel);
-        self.ui.text(&ver, vx + 2.0, vy, 12.5, self.ui.theme.ink_dim, Align::Left);
+        draw_rectangle(vx - 4.0, vy - ver_h * 0.5, vw, ver_h, self.ui.theme.panel);
+        self.ui.text(&ver, vx + 3.0, vy, ver_sz, self.ui.theme.ink_dim, Align::Left);
     }
 
     fn poll_map_tap(&mut self) {
@@ -1589,16 +1600,19 @@ impl App {
             );
         } else {
             // Wide single-row header
+            let desk = self.is_desktop_wide();
             let cy = tr.y + tr.h * 0.5;
-            self.ui.text(&turn_str, 12.0, cy, 17.0, turn_col, Align::Left);
+            let turn_sz = if desk { 20.0 } else { 17.0 };
+            self.ui.text(&turn_str, 14.0, cy, turn_sz, turn_col, Align::Left);
 
-            let res_x = 248.0f32.min(tr.w * 0.28);
+            let res_x = if desk { 268.0 } else { 248.0f32.min(tr.w * 0.28) };
             let avail_w = (help_r.x - res_x - 12.0).max(120.0);
             let res_line = format!(
                 "Marks: {}m   Tar: {}   Fish: {}   Timber: {}   Islands: {}/{}   Wealth: {}m",
                 me.marks, me.goods[0], me.goods[1], me.goods[2], my_isl, dom, my_wealth
             );
-            self.ui.text_fit(&res_line, res_x, cy, 14.5, avail_w, theme.ink, Align::Left);
+            let stats_sz = if desk { 18.0 } else { 14.5 };
+            self.ui.text_fit(&res_line, res_x, cy, stats_sz, avail_w, theme.ink, Align::Left);
         }
     }
 
@@ -1631,19 +1645,25 @@ impl App {
 
     /// Compact live faction standings panel shown in tall side docks so desktop space is informative.
     fn draw_standings_box(&self, ix: f32, top_y: f32, iw: f32, bottom_limit: f32) {
+        let wide = iw >= 360.0;
+        let row_h = if wide { 32.0 } else { 26.0 };
+        let row_step = if wide { 37.0 } else { 30.0 };
+        let hdr_off = if wide { 26.0 } else { 22.0 };
         let rows = self.gs.players.len() as f32;
-        let needed = 24.0 + rows * 30.0;
+        let needed = hdr_off + rows * row_step;
         if bottom_limit - top_y < needed + 8.0 {
             return;
         }
         let theme = self.ui.theme;
-        self.ui.text("ARCHIPELAGO STANDINGS", ix, top_y + 8.0, 12.0, theme.ink_dim, Align::Left);
+        let hdr_sz = if wide { 18.0 } else { 12.5 };
+        let row_sz = if wide { 18.0 } else { 13.0 };
+        self.ui.text("ARCHIPELAGO STANDINGS", ix, top_y + 10.0, hdr_sz, theme.ink_dim, Align::Left);
         let mut order: Vec<u8> = self.gs.players.iter().map(|p| p.id).collect();
         order.sort_by_key(|&a| std::cmp::Reverse(self.gs.wealth(a)));
-        let mut y = top_y + 22.0;
+        let mut y = top_y + hdr_off;
         for pid in order {
             let p = &self.gs.players[pid as usize];
-            let rr = Rect::new(ix, y, iw, 26.0);
+            let rr = Rect::new(ix, y, iw, row_h);
             self.ui.card(rr);
             draw_rectangle(rr.x, rr.y, 5.0, rr.h, theme.player_color(Some(pid)));
             let left = format!("[{}] {}", p.badge, p.name);
@@ -1657,24 +1677,25 @@ impl App {
                     self.gs.wealth(pid)
                 )
             };
-            self.ui.text(&left, rr.x + 11.0, rr.y + rr.h * 0.5, 12.5, theme.ink, Align::Left);
-            let lw = self.ui.text_size(&left, 12.5).x;
+            self.ui.text(&left, rr.x + 12.0, rr.y + rr.h * 0.5, row_sz, theme.ink, Align::Left);
+            let lw = self.ui.text_size(&left, row_sz).x;
             self.ui.text_fit(
                 &right,
-                rr.right() - 8.0,
+                rr.right() - 10.0,
                 rr.y + rr.h * 0.5,
-                12.5,
-                (rr.w - lw - 26.0).max(80.0),
+                row_sz,
+                (rr.w - lw - 28.0).max(80.0),
                 if p.eliminated { theme.ink_dim } else { theme.ink },
                 Align::Right,
             );
-            y += 30.0;
+            y += row_step;
         }
     }
 
     fn draw_dock_ai(&mut self, dr: Rect) {
         let theme = self.ui.theme;
-        let pad = 12.0;
+        let desk = self.is_desktop_wide() && dr.w >= 380.0;
+        let pad = if desk { 14.0 } else { 12.0 };
         let ix = dr.x + pad;
         let iw = dr.w - pad * 2.0;
 
@@ -1684,7 +1705,7 @@ impl App {
             &format!("[{}] {} is playing ({})", cur.badge, cur.name, self.gs.phase.name()),
             ix,
             dr.y + 22.0,
-            16.0,
+            if desk { 20.0 } else { 16.0 },
             iw,
             col,
             Align::Left,
@@ -1695,20 +1716,20 @@ impl App {
             .as_ref()
             .map(|s| s.status.as_str())
             .unwrap_or("Planning moves...");
-        self.ui.text_fit(status, ix, dr.y + 48.0, 14.0, iw, theme.ink, Align::Left);
+        self.ui.text_fit(status, ix, dr.y + 50.0, if desk { 18.0 } else { 14.0 }, iw, theme.ink, Align::Left);
 
-        let mut after_y = dr.y + 68.0;
+        let mut after_y = dr.y + 70.0;
         if let Some(b) = self.ai_step.as_ref().and_then(|s| s.last_battle.as_ref()) {
             let sum = format!(
                 "Battle: {} vs {} -> att -{}, def -{}",
                 ISLANDS[b.from].name, ISLANDS[b.to].name, b.att_loss, b.def_loss
             );
-            self.ui.text_fit(&sum, ix, dr.y + 72.0, 13.5, iw, theme.ink_dim, Align::Left);
-            after_y = dr.y + 92.0;
+            self.ui.text_fit(&sum, ix, dr.y + 76.0, if desk { 18.0 } else { 13.5 }, iw, theme.ink_dim, Align::Left);
+            after_y = dr.y + 98.0;
         }
 
         let skip_r = Rect::new(ix, dr.bottom() - 48.0 - 10.0, iw, 48.0);
-        self.draw_standings_box(ix, after_y + 8.0, iw, skip_r.y - 10.0);
+        self.draw_standings_box(ix, after_y + 10.0, iw, skip_r.y - 10.0);
         if self.ui.button_primary("skip_ai", skip_r, "Skip AI (Space)", true) {
             self.skip_all_ai_turns();
         }
@@ -1719,8 +1740,9 @@ impl App {
         let res = b_state.res.clone();
         let rolling = b_state.roll_t > 0.0;
         let theme = self.ui.theme;
+        let desk = self.is_desktop_wide() && dr.w >= 380.0;
 
-        let pad = 12.0;
+        let pad = if desk { 14.0 } else { 12.0 };
         let ix = dr.x + pad;
         let iw = dr.w - pad * 2.0;
 
@@ -1750,20 +1772,36 @@ impl App {
         } else {
             theme.ink
         };
-        self.ui.text_fit(&header, ix, dr.y + 19.0, 16.0, iw, h_col, Align::Left);
+        self.ui.text_fit(
+            &header,
+            ix,
+            dr.y + if desk { 22.0 } else { 19.0 },
+            if desk { 20.0 } else { 16.0 },
+            iw,
+            h_col,
+            Align::Left,
+        );
 
         // Cohesive bounded dice arena card so ATK/DEF labels, dice, and status stay tightly grouped on all screens.
         let btn_y = dr.bottom() - 46.0 - 10.0;
-        let arena_top = dr.y + 33.0;
-        let arena_h = (btn_y - arena_top - 8.0).clamp(96.0, 124.0);
+        let arena_top = dr.y + if desk { 40.0 } else { 33.0 };
+        let arena_h = if desk {
+            (btn_y - arena_top - 12.0).clamp(128.0, 140.0)
+        } else {
+            (btn_y - arena_top - 8.0).clamp(96.0, 124.0)
+        };
         let arena_r = Rect::new(ix, arena_top, iw, arena_h);
         self.ui.card(arena_r);
 
-        let pad_in = 10.0;
+        let pad_in = if desk { 12.0 } else { 10.0 };
         let ax = arena_r.x + pad_in;
         let aw = arena_r.w - pad_in * 2.0;
-        let die_s = ((arena_h - 60.0) * 0.92).clamp(32.0, 40.0).min((aw - 48.0) / 5.2);
-        let die_y = (arena_top + 21.0).round();
+        let die_s = if desk {
+            42.0f32.min((aw - 48.0) / 5.2)
+        } else {
+            ((arena_h - 60.0) * 0.92).clamp(32.0, 40.0).min((aw - 48.0) / 5.2)
+        };
+        let die_y = (arena_top + if desk { 28.0 } else { 21.0 }).round();
 
         let att_fill = theme.player_color(Some(res.attacker));
         let def_fill = theme.player_color(res.defender);
@@ -1774,8 +1812,10 @@ impl App {
         let def_n = res.def_dice.len();
         let gap = 7.0;
 
-        self.ui.text("ATK", ax, arena_top + 11.0, 12.0, theme.ink_dim, Align::Left);
-        self.ui.text("DEF", ax + aw, arena_top + 11.0, 12.0, theme.ink_dim, Align::Right);
+        let cap_sz = if desk { 18.0 } else { 12.0 };
+        let cap_y = arena_top + if desk { 14.0 } else { 11.0 };
+        self.ui.text("ATK", ax, cap_y, cap_sz, theme.ink_dim, Align::Left);
+        self.ui.text("DEF", ax + aw, cap_y, cap_sz, theme.ink_dim, Align::Right);
 
         for (i, &val) in res.att_dice.iter().enumerate() {
             let shown = if rolling { ((tick.wrapping_add(i as u8 * 2)) % 6) + 1 } else { val };
@@ -1812,19 +1852,27 @@ impl App {
                 "1 unit left on origin · tap Continue",
             )
         };
-        let sum_y = (die_y + die_s + 14.0).min(arena_r.bottom() - 22.0);
-        self.ui.text_fit(&summary, dr.x + dr.w * 0.5, sum_y, 13.5, aw, theme.ink, Align::Center);
+        let sum_y = (die_y + die_s + if desk { 20.0 } else { 14.0 }).min(arena_r.bottom() - if desk { 30.0 } else { 22.0 });
+        self.ui.text_fit(
+            &summary,
+            dr.x + dr.w * 0.5,
+            sum_y,
+            if desk { 18.0 } else { 13.5 },
+            aw,
+            theme.ink,
+            Align::Center,
+        );
         self.ui.text_fit(
             sub_note,
             dr.x + dr.w * 0.5,
-            (sum_y + 16.0).min(arena_r.bottom() - 7.0),
-            12.0,
+            (sum_y + if desk { 22.0 } else { 16.0 }).min(arena_r.bottom() - if desk { 10.0 } else { 7.0 }),
+            if desk { 18.0 } else { 12.0 },
             aw,
             theme.ink_dim,
             Align::Center,
         );
 
-        self.draw_standings_box(ix, arena_r.bottom() + 12.0, iw, btn_y - 10.0);
+        self.draw_standings_box(ix, arena_r.bottom() + 16.0, iw, btn_y - 10.0);
 
         // Action buttons: while rolling, tapping "Skip Roll" OR anywhere on the battle dock skips the roll
         // and reveals the settled result without closing the battle.
@@ -1871,7 +1919,8 @@ impl App {
 
     fn draw_dock_produce(&mut self, dr: Rect) {
         let theme = self.ui.theme;
-        let pad = 12.0;
+        let desk = self.is_desktop_wide() && dr.w >= 380.0;
+        let pad = if desk { 14.0 } else { 12.0 };
         let ix = dr.x + pad;
         let iw = dr.w - pad * 2.0;
 
@@ -1888,8 +1937,8 @@ impl App {
                 yields[0], yields[1], yields[2]
             ),
             ix,
-            dr.y + 19.0,
-            15.5,
+            dr.y + if desk { 21.0 } else { 19.0 },
+            if desk { 18.0 } else { 15.5 },
             iw,
             theme.ink,
             Align::Left,
@@ -1915,28 +1964,38 @@ impl App {
         } else {
             "Tap any island to inspect, or proceed to the market.".to_string()
         };
-        let after_tip = self.ui.text_wrap(&sub, ix, dr.y + 40.0, 13.5, iw, 17.0, 2, theme.ink_dim);
+        let after_tip = self.ui.text_wrap(
+            &sub,
+            ix,
+            dr.y + if desk { 45.0 } else { 40.0 },
+            if desk { 18.0 } else { 13.5 },
+            iw,
+            if desk { 21.0 } else { 17.0 },
+            2,
+            theme.ink_dim,
+        );
 
         let next_r = Rect::new(ix, dr.bottom() - 48.0 - 10.0, iw, 48.0);
 
         // Resource harvest & stockpile summary cards fill the Produce dock cleanly on phones & desktop.
-        let cards_top = (after_tip + 2.0).max(dr.y + 62.0);
-        let cards_h = (next_r.y - cards_top - 10.0).min(56.0);
+        let cards_top = (after_tip + if desk { 6.0 } else { 2.0 }).max(dr.y + if desk { 72.0 } else { 62.0 });
+        let cards_h = (next_r.y - cards_top - 10.0).min(if desk { 64.0 } else { 56.0 });
         if cards_h >= 40.0 {
             let cgap = 8.0;
             let cw = ((iw - cgap * 2.0) / 3.0).floor();
+            let card_sz = if desk { 18.0 } else { 12.5 };
             for (i, g) in Good::ALL.into_iter().enumerate() {
                 let cr = Rect::new(ix + i as f32 * (cw + cgap), cards_top, cw, cards_h);
                 self.ui.card(cr);
                 let top_cy = cr.y + cards_h * 0.34;
                 let bot_cy = cr.y + cards_h * 0.72;
-                draw_good_icon(g, cr.x + 12.0, top_cy, 6.0, theme.dark);
+                draw_good_icon(g, cr.x + 12.0, top_cy, if desk { 6.8 } else { 6.0 }, theme.dark);
                 self.ui.text_fit(
                     &format!("{} +{}", g.name(), yields[i]),
-                    cr.x + 23.0,
+                    cr.x + 24.0,
                     top_cy,
-                    12.5,
-                    (cw - 27.0).max(32.0),
+                    card_sz,
+                    (cw - 28.0).max(32.0),
                     if yields[i] > 0 { theme.green } else { theme.ink_dim },
                     Align::Left,
                 );
@@ -1944,13 +2003,13 @@ impl App {
                     &format!("Stock: {}", self.gs.players[0].goods[i]),
                     cr.x + 10.0,
                     bot_cy,
-                    12.5,
+                    card_sz,
                     (cw - 16.0).max(36.0),
                     theme.ink,
                     Align::Left,
                 );
             }
-            self.draw_standings_box(ix, cards_top + cards_h + 14.0, iw, next_r.y - 10.0);
+            self.draw_standings_box(ix, cards_top + cards_h + 18.0, iw, next_r.y - 10.0);
         }
 
         if self.ui.button_primary("next_phase", next_r, self.gs.phase.next_label(), true) {
@@ -1960,25 +2019,47 @@ impl App {
 
     fn draw_dock_trade(&mut self, dr: Rect, side_dock: bool) {
         let theme = self.ui.theme;
-        let pad = 10.0;
-        let ix = dr.x + pad;
-        let iw = dr.w - pad * 2.0;
+        let desk = side_dock && self.is_desktop_wide() && dr.w >= 380.0;
+        let pad = if desk { 14.0 } else { 10.0 };
+        let iw = if side_dock {
+            dr.w - pad * 2.0
+        } else {
+            // Keep wide bottom docks (e.g. tablet 820) compact instead of leaving a wide gap.
+            (dr.w - pad * 2.0).min(480.0)
+        };
+        let ix = (dr.x + (dr.w - iw) * 0.5).round();
 
         let hdr = if self.gs.round == 1 {
             "Market · 1 Unit needs 1 Tar + 1 Fish + 1 Timber"
         } else {
             "Shared Market · Buy (+) raises price, Sell (-) lowers"
         };
-        self.ui.text_fit(hdr, ix, dr.y + 16.0, 13.5, iw, theme.ink_dim, Align::Left);
+        self.ui.text_fit(
+            hdr,
+            ix,
+            dr.y + if desk { 19.0 } else { 16.0 },
+            if desk { 18.0 } else { 13.5 },
+            iw,
+            theme.ink_dim,
+            Align::Left,
+        );
 
         let next_h = 46.0;
         let next_y = dr.bottom() - next_h - 8.0;
-        let rows_top = dr.y + 28.0;
+        let rows_top = dr.y + if desk { 36.0 } else { 28.0 };
         let avail_h = (next_y - rows_top - 8.0).max(132.0);
         let row_gap = if side_dock { 8.0 } else { 5.0 };
         let row_h = ((avail_h - row_gap * 2.0) / 3.0).floor().clamp(44.0, 56.0);
 
-        let btn_w = if iw < 290.0 { 66.0 } else { 78.0 };
+        let btn_w = if iw < 290.0 {
+            66.0
+        } else if !side_dock && iw >= 420.0 {
+            94.0
+        } else if desk {
+            88.0
+        } else {
+            78.0
+        };
 
         for (i, g) in Good::ALL.into_iter().enumerate() {
             let ry = rows_top + i as f32 * (row_h + row_gap);
@@ -1997,7 +2078,15 @@ impl App {
 
             let info_w = (sell_r.x - (ix + 34.0) - 6.0).max(50.0);
             let info = format!("{} ({qty})", g.name());
-            self.ui.text_fit(&info, ix + 34.0, cy, 15.0, info_w, theme.ink, Align::Left);
+            self.ui.text_fit(
+                &info,
+                ix + 34.0,
+                cy,
+                if desk { 18.0 } else { 15.0 },
+                info_w,
+                theme.ink,
+                Align::Left,
+            );
 
             let sell_lbl = format!("- +{sell_p}m");
             if self.ui.button(&format!("sell_{i}"), sell_r, &sell_lbl, qty > 0) {
@@ -2010,7 +2099,9 @@ impl App {
         }
 
         let rows_bottom = rows_top + 3.0 * row_h + 2.0 * row_gap;
-        self.draw_standings_box(ix, rows_bottom + 16.0, iw, next_y - 10.0);
+        if side_dock {
+            self.draw_standings_box(ix, rows_bottom + 18.0, iw, next_y - 10.0);
+        }
 
         let next_r = Rect::new(ix, next_y, iw, next_h);
         if self.ui.button_primary("next_phase", next_r, self.gs.phase.next_label(), true) {
@@ -2020,7 +2111,8 @@ impl App {
 
     fn draw_dock_conquer(&mut self, dr: Rect, side_dock: bool) {
         let theme = self.ui.theme;
-        let pad = 12.0;
+        let desk = side_dock && self.is_desktop_wide() && dr.w >= 380.0;
+        let pad = if desk { 14.0 } else { 12.0 };
         let ix = dr.x + pad;
         let iw = dr.w - pad * 2.0;
 
@@ -2049,7 +2141,15 @@ impl App {
             }
             None => "Tap one of your islands [Y] to command".to_string(),
         };
-        self.ui.text_fit(&line1, ix, dr.y + 20.0, 15.5, iw, theme.ink, Align::Left);
+        self.ui.text_fit(
+            &line1,
+            ix,
+            dr.y + if desk { 22.0 } else { 20.0 },
+            if desk { 18.0 } else { 15.5 },
+            iw,
+            theme.ink,
+            Align::Left,
+        );
 
         let line2 = if self.hint_t > 0.0 && !self.hint_msg.is_empty() {
             self.hint_msg.clone()
@@ -2071,7 +2171,16 @@ impl App {
         } else {
             theme.ink_dim
         };
-        let after_hint = self.ui.text_wrap(&line2, ix, dr.y + 42.0, 13.5, iw, 17.0, 2, l2_col);
+        let after_hint = self.ui.text_wrap(
+            &line2,
+            ix,
+            dr.y + if desk { 46.0 } else { 42.0 },
+            if desk { 18.0 } else { 13.5 },
+            iw,
+            if desk { 21.0 } else { 17.0 },
+            2,
+            l2_col,
+        );
 
         let raise_label = "+1 Unit (1T 1F 1W)";
         if side_dock {
@@ -2121,9 +2230,9 @@ impl App {
         self.ui.buttons.clear();
 
         let veil = if self.ui.theme.dark {
-            Color::new(0.02, 0.05, 0.10, 0.66)
+            Color::new(0.02, 0.05, 0.10, 0.70)
         } else {
-            Color::new(0.06, 0.16, 0.28, 0.34)
+            Color::new(0.06, 0.16, 0.28, 0.44)
         };
         draw_rectangle(0.0, 0.0, sw, sh, veil);
 
@@ -2133,18 +2242,27 @@ impl App {
         });
         let won = outcome.winner == 0;
         let short = sh < 460.0;
+        let desk = self.is_desktop_wide();
 
-        let cw = (sw - 24.0).min(if short { 540.0 } else { 440.0 });
+        let cw = (sw - 24.0).min(if short {
+            540.0
+        } else if desk {
+            568.0
+        } else if sw >= 600.0 {
+            500.0
+        } else {
+            440.0
+        });
         let rows = self.gs.players.len() as f32;
-        let row_h = if short { 28.0 } else { 36.0 };
-        let ch = ((if short { 136.0 } else { 164.0 }) + rows * row_h).min(sh - 16.0);
+        let row_h = if short { 28.0 } else if desk { 42.0 } else { 36.0 };
+        let ch = ((if short { 136.0 } else if desk { 196.0 } else { 164.0 }) + rows * row_h).min(sh - 16.0);
         let card = Rect::new(((sw - cw) * 0.5).round(), ((sh - ch) * 0.5).round(), cw, ch);
         self.ui.panel(card);
 
-        let pad = 18.0;
+        let pad = if desk { 22.0 } else { 18.0 };
         let ix = card.x + pad;
         let iw = card.w - pad * 2.0;
-        let mut y = card.y + if short { 22.0 } else { 30.0 };
+        let mut y = card.y + if short { 22.0 } else if desk { 34.0 } else { 30.0 };
 
         let headline = if won { "VICTORY!" } else { "DEFEAT" };
         let h_col = if won {
@@ -2152,41 +2270,37 @@ impl App {
         } else {
             self.ui.theme.red
         };
-        let h_sz = if short { 24.0 } else { 30.0 };
+        let h_sz = if short { 24.0 } else if desk { 32.0 } else { 30.0 };
+        let pill_sz = if desk { 16.0 } else { 11.5 };
         if won && self.new_best {
             let hw = self.ui.text_size(headline, h_sz).x;
-            let pw = self.ui.text_size("NEW BEST", 11.5).x + 11.5 * 1.3;
+            let pw = self.ui.text_size("NEW BEST", pill_sz).x + pill_sz * 1.3;
             let hx = card.x + (card.w - (hw + 10.0 + pw)) * 0.5;
             self.ui.text(headline, hx, y, h_sz, h_col, Align::Left);
-            self.ui.pill("NEW BEST", hx + hw + 10.0, y, 11.5, Align::Left);
+            self.ui.pill("NEW BEST", hx + hw + 10.0, y, pill_sz, Align::Left);
         } else {
             self.ui.text(headline, card.x + card.w * 0.5, y, h_sz, h_col, Align::Center);
         }
-        y += if short { 20.0 } else { 26.0 };
+        y += if short { 20.0 } else if desk { 30.0 } else { 26.0 };
 
         let wname = &self.gs.players[outcome.winner as usize].name;
-        let reason_txt = if outcome.reason == WinReason::Domination
-            && self.gs.owned_count(outcome.winner) < GameState::domination_target()
-        {
-            "Domination (all rivals eliminated)"
-        } else {
-            outcome.reason.label()
-        };
+        let reason_txt = self.gs.outcome_reason_text(outcome);
         let sub = if won {
             format!("You triumphed in Round {} · {reason_txt}", self.gs.round)
         } else {
             format!("{wname} won in Round {} · {reason_txt}", self.gs.round)
         };
+        let body_sz = if desk { 18.0 } else { 14.0 };
         self.ui.text_fit(
             &sub,
             card.x + card.w * 0.5,
             y,
-            14.0,
+            body_sz,
             iw,
             self.ui.theme.ink_dim,
             Align::Center,
         );
-        y += if short { 18.0 } else { 24.0 };
+        y += if short { 18.0 } else if desk { 28.0 } else { 24.0 };
 
         // Standings sorted by wealth descending
         let mut order: Vec<u8> = self.gs.players.iter().map(|p| p.id).collect();
@@ -2201,22 +2315,30 @@ impl App {
             let isl_n = self.gs.owned_count(pid);
             let w = self.gs.wealth(pid);
             let left = format!("{}. [{}] {}", rank + 1, p.badge, p.name);
-            let right = format!("{isl_n} isl · {}m cash · {w}m wealth", p.marks);
-            self.ui.text(&left, rr.x + 14.0, rr.y + rr.h * 0.5, 14.0, self.ui.theme.ink, Align::Left);
-            let left_w = self.ui.text_size(&left, 14.0).x;
+            let right = if p.eliminated && isl_n == 0 {
+                format!("Eliminated · {}m cash · {w}m wealth", p.marks)
+            } else {
+                format!("{isl_n} isl · {}m cash · {w}m wealth", p.marks)
+            };
+            self.ui.text(&left, rr.x + 14.0, rr.y + rr.h * 0.5, body_sz, self.ui.theme.ink, Align::Left);
+            let left_w = self.ui.text_size(&left, body_sz).x;
             self.ui.text_fit(
                 &right,
                 rr.right() - 10.0,
                 rr.y + rr.h * 0.5,
-                14.0,
+                body_sz,
                 (rr.w - left_w - 30.0).max(110.0),
-                self.ui.theme.ink,
+                if p.eliminated && isl_n == 0 {
+                    self.ui.theme.ink_dim
+                } else {
+                    self.ui.theme.ink
+                },
                 Align::Right,
             );
             y += row_h;
         }
 
-        let btn_y = card.bottom() - 46.0 - if short { 12.0 } else { 14.0 };
+        let btn_y = card.bottom() - 46.0 - if short { 12.0 } else if desk { 16.0 } else { 14.0 };
         let gap = 10.0;
         let title_w = (iw * 0.38).floor();
         let again_w = iw - title_w - gap;
@@ -2241,29 +2363,49 @@ impl App {
 
         let sw = screen_width();
         let sh = screen_height();
-        let veil = Color::new(0.01, 0.03, 0.07, 0.75);
+        let veil = if self.ui.theme.dark {
+            Color::new(0.01, 0.03, 0.07, 0.80)
+        } else {
+            Color::new(0.05, 0.13, 0.24, 0.54)
+        };
         draw_rectangle(0.0, 0.0, sw, sh, veil);
 
         let short = sh < 460.0;
-        let cw = (sw - 24.0).min(if short { 580.0 } else { 470.0 });
-        let ch = (if short { 354.0f32 } else { 440.0f32 }).min(sh - 16.0);
+        let desk = self.is_desktop_wide();
+        let cw = (sw - 24.0).min(if short {
+            580.0
+        } else if desk {
+            604.0
+        } else if sw >= 600.0 {
+            520.0
+        } else {
+            470.0
+        });
+        let ch = (if short {
+            354.0f32
+        } else if desk {
+            540.0f32
+        } else {
+            440.0f32
+        })
+        .min(sh - 16.0);
         let card = Rect::new(((sw - cw) * 0.5).round(), ((sh - ch) * 0.5).round(), cw, ch);
         self.ui.panel(card);
 
-        let pad = 16.0;
+        let pad = if desk { 22.0 } else { 16.0 };
         let ix = card.x + pad;
         let iw = card.w - pad * 2.0;
-        let mut y = card.y + if short { 22.0 } else { 28.0 };
+        let mut y = card.y + if short { 22.0 } else if desk { 32.0 } else { 28.0 };
 
         self.ui.text(
             "HOW TO PLAY SAARISTO",
             ix,
             y,
-            if short { 18.0 } else { 21.0 },
+            if short { 18.0 } else if desk { 28.0 } else { 21.0 },
             self.ui.theme.accent,
             Align::Left,
         );
-        y += if short { 22.0 } else { 28.0 };
+        y += if short { 22.0 } else if desk { 34.0 } else { 28.0 };
 
         let lines: &[(&str, &str)] = &[
             ("WIN:", "Own 12/16 islands (70%) OR hold most Wealth after 12 rounds."),
@@ -2274,14 +2416,16 @@ impl App {
             ("MOVE:", "Tap your island (2+ units), then tap a green owned neighbor."),
             ("KEYS:", "Arrows + Enter island, N next phase, R raise, Space skip, Esc back."),
         ];
-        let step_y = if short { 34.0 } else { 44.0 };
+        let step_y = if short { 34.0 } else if desk { 54.0 } else { 44.0 };
+        let txt_sz = if desk { 18.0 } else { 13.5 };
+        let body_off = if desk { 20.0 } else { 15.0 };
         for &(head, body) in lines {
-            self.ui.text(head, ix, y, 13.0, self.ui.theme.gold, Align::Left);
-            self.ui.text_fit(body, ix, y + 15.0, 13.0, iw, self.ui.theme.ink, Align::Left);
+            self.ui.text(head, ix, y, txt_sz, self.ui.theme.gold, Align::Left);
+            self.ui.text_fit(body, ix, y + body_off, txt_sz, iw, self.ui.theme.ink, Align::Left);
             y += step_y;
         }
 
-        let close_r = Rect::new(ix, card.bottom() - 46.0 - 12.0, iw, 46.0);
+        let close_r = Rect::new(ix, card.bottom() - 46.0 - if desk { 16.0 } else { 12.0 }, iw, 46.0);
         if self.ui.button_primary("close_help", close_r, "Got It", true) {
             self.help_open = false;
             self.audio.play(Sfx::Click);

@@ -39,11 +39,11 @@ impl Theme {
                 sea_deep: Color::new(0.035, 0.095, 0.175, 1.0),
                 sea_mid: Color::new(0.055, 0.145, 0.255, 1.0),
                 sea_shoal: Color::new(0.09, 0.225, 0.365, 1.0),
-                panel: Color::new(0.045, 0.085, 0.15, 0.96),
-                panel_alt: Color::new(0.075, 0.135, 0.225, 0.98),
-                border: Color::new(0.18, 0.31, 0.47, 1.0),
-                ink: Color::new(0.945, 0.965, 0.988, 1.0),
-                ink_dim: Color::new(0.62, 0.71, 0.81, 1.0),
+                panel: Color::new(0.045, 0.085, 0.15, 0.985),
+                panel_alt: Color::new(0.075, 0.135, 0.225, 0.99),
+                border: Color::new(0.20, 0.34, 0.50, 1.0),
+                ink: Color::new(0.95, 0.97, 0.992, 1.0),
+                ink_dim: Color::new(0.75, 0.82, 0.90, 1.0),
                 btn: Color::new(0.08, 0.15, 0.25, 0.98),
                 btn_hot: Color::new(0.13, 0.23, 0.37, 1.0),
                 btn_disabled: Color::new(0.06, 0.10, 0.17, 0.70),
@@ -63,23 +63,23 @@ impl Theme {
                 sea_deep: Color::new(0.76, 0.865, 0.945, 1.0),
                 sea_mid: Color::new(0.835, 0.91, 0.97, 1.0),
                 sea_shoal: Color::new(0.91, 0.955, 0.99, 1.0),
-                panel: Color::new(0.975, 0.988, 1.0, 0.97),
-                panel_alt: Color::new(0.915, 0.95, 0.985, 0.98),
-                border: Color::new(0.58, 0.71, 0.83, 1.0),
-                ink: Color::new(0.055, 0.11, 0.19, 1.0),
-                ink_dim: Color::new(0.25, 0.35, 0.46, 1.0),
-                btn: Color::new(0.885, 0.93, 0.975, 0.98),
+                panel: Color::new(0.975, 0.988, 1.0, 0.99),
+                panel_alt: Color::new(0.915, 0.95, 0.985, 0.99),
+                border: Color::new(0.54, 0.68, 0.81, 1.0),
+                ink: Color::new(0.045, 0.095, 0.17, 1.0),
+                ink_dim: Color::new(0.16, 0.25, 0.36, 1.0),
+                btn: Color::new(0.885, 0.93, 0.975, 0.99),
                 btn_hot: Color::new(0.79, 0.88, 0.96, 1.0),
-                btn_disabled: Color::new(0.925, 0.95, 0.975, 0.75),
-                accent: Color::new(0.012, 0.412, 0.631, 1.0),
-                accent_hot: Color::new(0.025, 0.34, 0.52, 1.0),
+                btn_disabled: Color::new(0.925, 0.95, 0.975, 0.80),
+                accent: Color::new(0.01, 0.36, 0.56, 1.0),
+                accent_hot: Color::new(0.02, 0.29, 0.46, 1.0),
                 accent_ink: Color::new(1.0, 1.0, 1.0, 1.0),
                 island_rock: Color::new(0.58, 0.63, 0.68, 1.0),
                 island_pine: Color::new(0.18, 0.44, 0.30, 1.0),
                 lane: Color::new(0.11, 0.28, 0.47, 0.62),
-                gold: Color::new(0.74, 0.48, 0.04, 1.0),
-                green: Color::new(0.08, 0.52, 0.30, 1.0),
-                red: Color::new(0.80, 0.16, 0.16, 1.0),
+                gold: Color::new(0.55, 0.33, 0.01, 1.0),
+                green: Color::new(0.05, 0.43, 0.24, 1.0),
+                red: Color::new(0.74, 0.12, 0.13, 1.0),
             }
         }
     }
@@ -135,7 +135,8 @@ pub struct Ui {
 /// Pre-rasterised character set — strictly every glyph drawn on the canvas.
 const GLYPHS: &str = " !\"#$%&'()*+,-./0123456789:;<=>?@ABCDEFGHIJKLMNOPQRSTUVWXYZ[\\]^_`abcdefghijklmnopqrstuvwxyz{|}~äöåÄÖÅ·";
 /// Logical CSS-px font sizes; `warm_fonts` pre-caches `(fs * dpi_scale).ceil()` to match macroquad's internal scaling.
-const FONT_SIZES: [u16; 6] = [12, 14, 16, 18, 24, 32];
+const FONT_SIZES: [u16; 7] = [14, 16, 18, 20, 24, 28, 32];
+const DESKTOP_SNAPS: [u16; 6] = [16, 18, 20, 24, 28, 32];
 
 impl Ui {
     pub fn new() -> Self {
@@ -182,16 +183,36 @@ impl Ui {
         }
     }
 
+    fn safe(s: &str) -> std::borrow::Cow<'_, str> {
+        if s.chars().all(|c| GLYPHS.contains(c)) {
+            std::borrow::Cow::Borrowed(s)
+        } else {
+            std::borrow::Cow::Owned(
+                s.chars()
+                    .map(|c| if GLYPHS.contains(c) { c } else { '?' })
+                    .collect(),
+            )
+        }
+    }
+
     fn font_px(&self, size: f32) -> (u16, f32) {
         let want = size.max(8.0);
-        // On 1x DPI screens, fractional downscaling of the bitmap font drops 1-px stems;
-        // snap body sizes to exact 1.0x pre-warmed sizes unless `text_fit` shrinks below 11.5.
-        if self.dpi <= 1.25 && (11.5..=20.0).contains(&want) {
-            let snapped = FONT_SIZES
-                .into_iter()
-                .rfind(|&fs| fs as f32 <= want + 0.6)
-                .unwrap_or(12);
-            return (snapped, 1.0);
+        // On 1x DPI screens, ProggyClean below 16px drops below 1-px stroke coverage;
+        // snap UI sizes >= 11.5 to crisp >= 16px 1.0x pre-warmed sizes.
+        if self.dpi <= 1.25 {
+            if want >= 11.5 {
+                let fs = DESKTOP_SNAPS
+                    .into_iter()
+                    .min_by(|&a, &b| {
+                        (a as f32 - want)
+                            .abs()
+                            .partial_cmp(&(b as f32 - want).abs())
+                            .unwrap()
+                    })
+                    .unwrap_or(18);
+                return (fs, 1.0);
+            }
+            return (14, (want / 14.0).min(1.0));
         }
         let fs = FONT_SIZES
             .into_iter()
@@ -200,16 +221,66 @@ impl Ui {
         (fs, want / fs as f32)
     }
 
+    fn use_integer_1x(&self, scale: f32) -> bool {
+        (self.dpi - 1.0).abs() < 0.05 && (scale - 1.0).abs() < 0.01
+    }
+
+    fn char_adv_1x(fs: u16) -> f32 {
+        measure_text("A", None, fs, 1.0).width.round().max(5.0)
+    }
+
     pub fn text_size(&self, s: &str, size: f32) -> Vec2 {
+        let s = Self::safe(s);
         let (fs, scale) = self.font_px(size);
-        let d = measure_text(s, None, fs, scale);
+        if self.use_integer_1x(scale) {
+            let w = s.chars().count() as f32 * Self::char_adv_1x(fs);
+            return vec2(w, fs as f32);
+        }
+        let d = measure_text(s.as_ref(), None, fs, scale);
         vec2(d.width, size)
     }
 
     /// Draw crisp text vertically centered on `cy`.
     pub fn text(&self, s: &str, x: f32, cy: f32, size: f32, color: Color, align: Align) {
+        let s = Self::safe(s);
+        let s = s.as_ref();
+        if s.is_empty() {
+            return;
+        }
         let (fs, scale) = self.font_px(size);
         let d = measure_text(s, None, fs, scale);
+        if self.use_integer_1x(scale) {
+            let adv = Self::char_adv_1x(fs);
+            let w = s.chars().count() as f32 * adv;
+            let dx = match align {
+                Align::Left => x,
+                Align::Center => x - w / 2.0,
+                Align::Right => x - w,
+            }
+            .round();
+            let dy = (cy - d.height / 2.0 + d.offset_y).round();
+            let params = TextParams {
+                font_size: fs,
+                font_scale: 1.0,
+                color,
+                ..Default::default()
+            };
+            // Step each monospaced character on exact integer device pixels so linear atlas
+            // filtering never smears vertical stems; double-pass non-16/32 sizes to match sRGB 2.2 gamma.
+            let boost = fs != 16 && fs != 32;
+            let mut buf = [0u8; 4];
+            for (i, ch) in s.chars().enumerate() {
+                if ch != ' ' {
+                    let cs: &str = ch.encode_utf8(&mut buf);
+                    let cx = dx + i as f32 * adv;
+                    draw_text_ex(cs, cx, dy, params.clone());
+                    if boost {
+                        draw_text_ex(cs, cx, dy, params.clone());
+                    }
+                }
+            }
+            return;
+        }
         let dx = match align {
             Align::Left => x,
             Align::Center => x - d.width / 2.0,
@@ -228,6 +299,19 @@ impl Ui {
     /// Draw text fitted within `max_w` so labels never clip or overflow on narrow screens.
     #[allow(clippy::too_many_arguments)]
     pub fn text_fit(&self, s: &str, x: f32, cy: f32, max_size: f32, max_w: f32, color: Color, align: Align) {
+        if self.dpi <= 1.25 {
+            let cap = max_size.max(16.0) + 0.5;
+            for &cand in &[32.0f32, 28.0, 24.0, 20.0, 18.0, 16.0] {
+                if cand <= cap && self.text_size(s, cand).x <= max_w {
+                    self.text(s, x, cy, cand, color, align);
+                    return;
+                }
+            }
+            let w14 = measure_text(Self::safe(s).as_ref(), None, 14, 1.0).width.max(1.0);
+            let scaled = (14.0 * (max_w / w14)).clamp(9.0, 11.4);
+            self.text(s, x, cy, scaled, color, align);
+            return;
+        }
         let mut size = max_size;
         for _ in 0..3 {
             let w = self.text_size(s, size).x;

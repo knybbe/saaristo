@@ -16,7 +16,7 @@ _Updated 2026-12-12._
   - Nordic sea-chart palette in both **Light** and **Dark** modes following `prefers-color-scheme` dynamically (Yearly Labs page chrome + matching canvas light/dark palettes).
   - Color-blind distinguishable seats: distinct hues + single-letter owner badges (`Y`, `K`, `S`, `O`) paired with unit counts (`Y·4`) + geometric coastline patterns (double ring, diagonal ticks, coastal dots, cardinal bars).
   - Disjoint responsive regions (`top_rect`, `map_rect`, `dock_rect`) across portrait phones (`360×780`, `412×915`), short landscape phones (`844×390`, right-hand dock), tablets (`820×1180`), and desktop (`1440×900`, right-hand dock) so HUD and market panels never cover islands or overlap each other; Produce dock shows per-good harvest/stockpile cards, battle dock groups `ATK`/`DEF` dice inside a bounded card, and tall side docks show live `ARCHIPELAGO STANDINGS`.
-  - Pre-warmed fixed glyph atlas (`[12, 14, 16, 18, 24, 32]`, pixel-snapped `1.0x` on 1x DPI screens) and vector icons/dice so WebGL never reallocates or deletes font textures mid-session and desktop text never drops 1-px glyph stems.
+  - Pre-warmed fixed glyph atlas (`[14, 16, 18, 20, 24, 28, 32]`, integer-stepped `>= 16px` `1.0x` glyphs with sRGB stem-coverage boost on 1x DPI desktop) and WCAG AA+ light/dark palette tokens so WebGL never reallocates font textures mid-session and desktop/phone text stays crisp.
 - **Accessibility & Persistence**:
   - Visually hidden `<nav id="a11y-controls">` button layer synced from Rust, with `aria-pressed` on toggle buttons (`1/2/3 AI`, `Easy/Normal`, `Mute sound`), `aria-live="polite"` phase/outcome announcements, and visible canvas keyboard focus rings.
   - Best victory record and mute state persisted in `localStorage` (`saaristo-best-v1`, `saaristo-muted-v1`).
@@ -25,12 +25,12 @@ _Updated 2026-12-12._
 
 ## Sizes
 
-- Release WASM (`opt-level = "z"`, LTO, strip): **501,691 bytes raw (~489.9 KB), 193,465 bytes gzip (~188.9 KB)**.
+- Release WASM (`opt-level = "z"`, LTO, strip): **506,413 bytes raw (~494.5 KB), 195,491 bytes gzip (~190.9 KB)**.
 - `mq_js_bundle.js`: 37,407 bytes.
 
 ## Tests
 
-- `cargo test`: 10/10 passing (production, market price movement & drift, fixed-seed dice determinism, conquest & garrison transfer, domination victory, wealth win/loss at round N, AI turn termination across 60 seeds/difficulties, full 4-AI match termination + serialization round-trip, autoplay domination & passive human loss).
+- `cargo test`: 11/11 passing (production, market price movement & drift, fixed-seed dice determinism, conquest & garrison transfer, domination victory & truthful domination outcome reason formatting, wealth win/loss at round N, AI turn termination across 60 seeds/difficulties, full 4-AI match termination + serialization round-trip, autoplay domination & passive human loss).
 - `tests/e2e/run.mjs`: self-contained `package.json` + `package-lock.json`; Playwright suites (`a11y`, `session`, `shots` across 5 viewports × light/dark × 8 screens = 80 screenshots) using sequence-ordered UI telemetry (`battle: "rolling"|"settled"|null`, `selected`, `enabled`, `phase`, `turn`) and `closeBattle` retries with zero fixed timing sleeps, verified locally and against live GitHub Pages.
 
 ## Known weaknesses
