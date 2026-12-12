@@ -489,6 +489,322 @@ pub fn layout_labels(
     (badges, labels)
 }
 
+#[derive(Clone, Debug)]
+pub struct PopupInput {
+    pub island: usize,
+    pub text: String,
+}
+
+#[allow(clippy::too_many_arguments)]
+fn ring_popup_candidates(
+    ix0: f32,
+    iy0: f32,
+    ix1: f32,
+    iy1: f32,
+    cx: f32,
+    cy: f32,
+    lw: f32,
+    lh: f32,
+    g: f32,
+    min_x: f32,
+    max_x: f32,
+    min_y: f32,
+    max_y: f32,
+    out: &mut Vec<Rect>,
+) {
+    out.clear();
+    let x_left = (ix0 - g - lw).clamp(min_x, max_x).round();
+    let x_right = (ix1 + g).clamp(min_x, max_x).round();
+    let y_top = (iy0 - g - lh).clamp(min_y, max_y).round();
+    let y_bot = (iy1 + g).clamp(min_y, max_y).round();
+    let mid_x = (cx - lw * 0.5).clamp(min_x, max_x).round();
+    let mid_y = (cy - lh * 0.5).clamp(min_y, max_y).round();
+
+    let half_span_x = (mid_x - x_left).abs().max((x_right - mid_x).abs());
+    let half_span_y = (mid_y - y_top).abs().max((y_bot - mid_y).abs());
+    let step = if g <= 48.0 { 8.0 } else { 14.0 };
+    let max_k = ((half_span_x.max(half_span_y) / step).ceil() as i32).max(0) + 1;
+
+    let mut push_unique = |x: f32, y: f32| {
+        let r = Rect::new(
+            x.clamp(min_x, max_x).round(),
+            y.clamp(min_y, max_y).round(),
+            lw,
+            lh,
+        );
+        if !out.contains(&r) {
+            out.push(r);
+        }
+    };
+
+    for k in 0..=max_k {
+        let d = k as f32 * step;
+        if k == 0 {
+            push_unique(mid_x, y_top);
+            push_unique(mid_x, y_bot);
+            push_unique(x_left, mid_y);
+            push_unique(x_right, mid_y);
+        } else {
+            for s in [-d, d] {
+                let x = mid_x + s;
+                if x >= x_left - step && x <= x_right + step {
+                    push_unique(x.clamp(x_left, x_right), y_top);
+                }
+            }
+            for s in [-d, d] {
+                let x = mid_x + s;
+                if x >= x_left - step && x <= x_right + step {
+                    push_unique(x.clamp(x_left, x_right), y_bot);
+                }
+            }
+            for s in [-d, d] {
+                let y = mid_y + s;
+                if y >= y_top - step && y <= y_bot + step {
+                    push_unique(x_left, y.clamp(y_top, y_bot));
+                }
+            }
+            for s in [-d, d] {
+                let y = mid_y + s;
+                if y >= y_top - step && y <= y_bot + step {
+                    push_unique(x_right, y.clamp(y_top, y_bot));
+                }
+            }
+        }
+    }
+}
+
+/// Pure, GPU-free collision-avoiding harvest popup layout.
+/// Tries placing each popup above, below, left, or right of its island (picking the first free
+/// position overlapping no shown label plate, badge, or popup); if none is free, offsets it along
+/// expanding rings while keeping every popup inside `bounds`.
+pub fn layout_popups(
+    popups: &[PopupInput],
+    islands: &[(Vec2, f32)],
+    badges: &[BadgeBox],
+    labels: &[LabelBox],
+    bounds: Rect,
+    measure: &dyn Fn(&str, f32) -> f32,
+) -> Vec<Rect> {
+    const POP_FONT_PX: f32 = 16.0;
+    const POP_H: f32 = 22.0;
+    const GAPS_NEAR: [f32; 5] = [3.0, 12.0, 22.0, 34.0, 48.0];
+    const GAPS_FAR: [f32; 10] = [
+        68.0, 92.0, 122.0, 160.0, 210.0, 270.0, 350.0, 450.0, 580.0, 720.0,
+    ];
+
+    let m = popups.len();
+    if m == 0 {
+        return Vec::new();
+    }
+
+    struct Meta {
+        c: Vec2,
+        lw: f32,
+        ix0: f32,
+        iy0: f32,
+        ix1: f32,
+        iy1: f32,
+        margin: f32,
+        min_x: f32,
+        max_x: f32,
+        min_y: f32,
+        max_y: f32,
+        primaries: [Rect; 4],
+        free_primaries: usize,
+    }
+
+    let static_free = |cand: Rect, margin: f32, pad: f32| -> bool {
+        inside_bounds(cand, bounds, margin)
+            && badges.iter().all(|b| !rects_overlap(cand, b.rect, pad))
+            && labels
+                .iter()
+                .all(|l| l.mode == LabelMode::Hidden || !rects_overlap(cand, l.rect, pad))
+    };
+
+    let metas: Vec<Meta> = popups
+        .iter()
+        .map(|p| {
+            let lw = (measure(&p.text, POP_FONT_PX) + 12.0).round();
+            let (c, r) = islands
+                .get(p.island)
+                .copied()
+                .unwrap_or((bounds.center(), 16.0));
+            let br = badges
+                .iter()
+                .find(|b| b.id == p.island)
+                .map(|b| b.rect)
+                .unwrap_or(Rect::new(c.x, c.y, 0.0, 0.0));
+            let ix0 = (c.x - r).min(br.x);
+            let ix1 = (c.x + r).max(br.right());
+            let iy0 = (c.y - r).min(br.y);
+            let iy1 = (c.y + r).max(br.bottom());
+            let margin = if bounds.w >= lw + 4.0 && bounds.h >= POP_H + 4.0 {
+                2.0
+            } else {
+                0.0
+            };
+            let min_x = (bounds.x + margin).round();
+            let max_x = (bounds.right() - margin - lw).max(min_x).round();
+            let min_y = (bounds.y + margin).round();
+            let max_y = (bounds.bottom() - margin - POP_H).max(min_y).round();
+            let mid_x = (c.x - lw * 0.5).clamp(min_x, max_x).round();
+            let mid_y = (c.y - POP_H * 0.5).clamp(min_y, max_y).round();
+            // (1) above, (2) below, (3) left, (4) right
+            let primaries = [
+                Rect::new(mid_x, (iy0 - 3.0 - POP_H).round(), lw, POP_H),
+                Rect::new(mid_x, (iy1 + 3.0).round(), lw, POP_H),
+                Rect::new((ix0 - 4.0 - lw).round(), mid_y, lw, POP_H),
+                Rect::new((ix1 + 4.0).round(), mid_y, lw, POP_H),
+            ];
+            let free_primaries = primaries
+                .iter()
+                .filter(|&&cand| static_free(cand, margin, 2.0))
+                .count();
+            Meta {
+                c,
+                lw,
+                ix0,
+                iy0,
+                ix1,
+                iy1,
+                margin,
+                min_x,
+                max_x,
+                min_y,
+                max_y,
+                primaries,
+                free_primaries,
+            }
+        })
+        .collect();
+
+    let mut order: Vec<usize> = (0..m).collect();
+    order.sort_by_key(|&i| (metas[i].free_primaries, i));
+
+    let mut out = vec![Rect::new(0.0, 0.0, 0.0, 0.0); m];
+    let mut placed: Vec<Rect> = Vec::with_capacity(m);
+    let mut ring_buf: Vec<Rect> = Vec::with_capacity(64);
+
+    for idx in order {
+        let meta = &metas[idx];
+        let is_free = |cand: Rect, pad: f32, avoid_land: bool, placed: &[Rect]| -> bool {
+            static_free(cand, meta.margin, pad)
+                && placed.iter().all(|&p| !rects_overlap(cand, p, pad))
+                && (!avoid_land
+                    || islands.iter().all(|&(oc, orad)| {
+                        let hr = orad * 0.65;
+                        !rects_overlap(
+                            cand,
+                            Rect::new(oc.x - hr, oc.y - hr, hr * 2.0, hr * 2.0),
+                            0.0,
+                        )
+                    }))
+        };
+
+        // 1. Try above, below, left, right first (preferring open water when multiple are free).
+        let mut chosen = meta
+            .primaries
+            .iter()
+            .copied()
+            .find(|&cand| is_free(cand, 2.0, true, &placed))
+            .or_else(|| {
+                meta.primaries
+                    .iter()
+                    .copied()
+                    .find(|&cand| is_free(cand, 2.0, false, &placed))
+            });
+
+        // 2. If none of the 4 cardinal slots is free, offset outward along near then far rings.
+        if chosen.is_none() {
+            'search: for pad in [2.0, 0.5] {
+                for gaps in [&GAPS_NEAR[..], &GAPS_FAR[..]] {
+                    for avoid_land in [true, false] {
+                        for &g in gaps {
+                            ring_popup_candidates(
+                                meta.ix0,
+                                meta.iy0,
+                                meta.ix1,
+                                meta.iy1,
+                                meta.c.x,
+                                meta.c.y,
+                                meta.lw,
+                                POP_H,
+                                g,
+                                meta.min_x,
+                                meta.max_x,
+                                meta.min_y,
+                                meta.max_y,
+                                &mut ring_buf,
+                            );
+                            if let Some(&cand) = ring_buf
+                                .iter()
+                                .find(|&&cand| is_free(cand, pad, avoid_land, &placed))
+                            {
+                                chosen = Some(cand);
+                                break 'search;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        // 3. Ultimate fallback (only reachable if bounds is artificially packed): stay inside bounds
+        // with minimum overlaps.
+        let final_rect = chosen.unwrap_or_else(|| {
+            let mut best = clamp_rect_into(meta.primaries[0], bounds, meta.margin);
+            let mut best_pen = i32::MAX;
+            for &g in GAPS_NEAR.iter().chain(GAPS_FAR.iter()) {
+                ring_popup_candidates(
+                    meta.ix0,
+                    meta.iy0,
+                    meta.ix1,
+                    meta.iy1,
+                    meta.c.x,
+                    meta.c.y,
+                    meta.lw,
+                    POP_H,
+                    g,
+                    meta.min_x,
+                    meta.max_x,
+                    meta.min_y,
+                    meta.max_y,
+                    &mut ring_buf,
+                );
+                for &cand in &ring_buf {
+                    let clamped = clamp_rect_into(cand, bounds, meta.margin);
+                    let mut pen = 0i32;
+                    for &pp in &placed {
+                        if rects_overlap(clamped, pp, 0.0) {
+                            pen += 100;
+                        }
+                    }
+                    for bb in badges {
+                        if rects_overlap(clamped, bb.rect, 0.0) {
+                            pen += 40;
+                        }
+                    }
+                    for lb in labels {
+                        if lb.mode != LabelMode::Hidden && rects_overlap(clamped, lb.rect, 0.0) {
+                            pen += 20;
+                        }
+                    }
+                    if pen < best_pen {
+                        best_pen = pen;
+                        best = clamped;
+                    }
+                }
+            }
+            best
+        });
+
+        out[idx] = final_rect;
+        placed.push(final_rect);
+    }
+
+    out
+}
+
 pub struct FloatingPopup {
     pub island: usize,
     pub good: Good,
@@ -625,6 +941,38 @@ pub fn compute_map_labels(
         .collect();
 
     layout_labels(&inputs, layout.map_rect, &|txt, sz| ui.text_size(txt, sz).x)
+}
+
+pub fn compute_map_popups(
+    ui: &Ui,
+    layout: &Layout,
+    map: &MapDef,
+    view: MapView,
+    popups: &[FloatingPopup],
+    badges: &[BadgeBox],
+    labels: &[LabelBox],
+) -> Vec<Rect> {
+    if popups.is_empty() {
+        return Vec::new();
+    }
+    let islands: Vec<(Vec2, f32)> = (0..map.len())
+        .map(|id| {
+            (
+                layout.island_pos(map, id, view),
+                layout.island_visual_radius(map, id, view),
+            )
+        })
+        .collect();
+    let inputs: Vec<PopupInput> = popups
+        .iter()
+        .map(|p| PopupInput {
+            island: p.island,
+            text: format!("+{} {}", p.amount, p.good.name()),
+        })
+        .collect();
+    layout_popups(&inputs, &islands, badges, labels, layout.map_rect, &|txt, sz| {
+        ui.text_size(txt, sz).x
+    })
 }
 
 pub fn draw_map(
@@ -929,62 +1277,40 @@ pub fn draw_map(
 
     // Layer 11: Floating "+N Good" production popups (>= 16 px text on a solid plate),
     // placed around each producing island to avoid covering badges, shown labels, or other popups.
-    let mut placed_popups: Vec<Rect> = Vec::with_capacity(st.popups.len());
-    for pop in st.popups {
+    let popup_rects = compute_map_popups(ui, layout, map, st.view, st.popups, &badges, &labels);
+    let mut drawn_popups = popup_rects.clone();
+    for (i, (pop, &base_pr)) in st.popups.iter().zip(popup_rects.iter()).enumerate() {
         if pop.island >= n {
             continue;
         }
-        let c = layout.island_pos(map, pop.island, st.view);
-        let r = layout.island_visual_radius(map, pop.island, st.view);
         let prog = (1.0 - pop.t / 1.7).clamp(0.0, 1.0);
         let alpha = (1.0 - prog * prog).clamp(0.0, 1.0);
-        let drift_y = prog * 12.0;
-        let label = format!("+{} {}", pop.amount, pop.good.name());
-        let pop_sz = 16.0;
-        let lw = ui.text_size(&label, pop_sz).x + 12.0;
-        let lh = 22.0;
-
-        let cand_centers = [
-            vec2(c.x, c.y - r - 13.0 - drift_y),
-            vec2(c.x + r + lw * 0.5 + 5.0, c.y - 6.0 - drift_y * 0.6),
-            vec2(c.x - r - lw * 0.5 - 5.0, c.y - 6.0 - drift_y * 0.6),
-            vec2(c.x + r * 0.7 + lw * 0.35, c.y - r - 11.0 - drift_y),
-            vec2(c.x - r * 0.7 - lw * 0.35, c.y - r - 11.0 - drift_y),
-            vec2(c.x, c.y + r + 14.0 - drift_y * 0.4),
-        ];
-
-        let mut best_pr = Rect::new(0.0, 0.0, lw, lh);
-        let mut best_pen = i32::MAX;
-        for cc in cand_centers {
-            let cx = cc.x.clamp(mr.x + lw * 0.5 + 4.0, mr.right() - lw * 0.5 - 4.0);
-            let cy = cc.y.clamp(mr.y + lh * 0.5 + 4.0, mr.bottom() - lh * 0.5 - 4.0);
-            let cand_r = Rect::new((cx - lw * 0.5).round(), (cy - lh * 0.5).round(), lw, lh);
-            let mut pen = 0i32;
-            for pp in &placed_popups {
-                if rects_overlap(cand_r, *pp, 2.0) {
-                    pen += 100;
-                }
-            }
-            for bb in &badges {
-                if rects_overlap(cand_r, bb.rect, 2.0) {
-                    pen += 40;
-                }
-            }
-            for lb in &labels {
-                if lb.mode != LabelMode::Hidden && rects_overlap(cand_r, lb.rect, 1.0) {
-                    pen += 12;
-                }
-            }
-            if pen < best_pen {
-                best_pen = pen;
-                best_pr = cand_r;
-                if pen == 0 {
-                    break;
-                }
+        let max_drift = if st.waves_frozen {
+            0
+        } else {
+            (prog * 8.0).round() as i32
+        };
+        let mut best_pr = base_pr;
+        for d in (1..=max_drift).rev() {
+            let cand = Rect::new(base_pr.x, base_pr.y - d as f32, base_pr.w, base_pr.h);
+            let ok = inside_bounds(cand, mr, 2.0)
+                && badges.iter().all(|b| !rects_overlap(cand, b.rect, 1.0))
+                && labels
+                    .iter()
+                    .all(|l| l.mode == LabelMode::Hidden || !rects_overlap(cand, l.rect, 1.0))
+                && drawn_popups
+                    .iter()
+                    .enumerate()
+                    .all(|(j, &other)| j == i || !rects_overlap(cand, other, 1.0));
+            if ok {
+                best_pr = cand;
+                break;
             }
         }
-        placed_popups.push(best_pr);
+        drawn_popups[i] = best_pr;
 
+        let label = format!("+{} {}", pop.amount, pop.good.name());
+        let pop_sz = 16.0;
         let bg = Color::new(theme.panel.r, theme.panel.g, theme.panel.b, 0.96 * alpha);
         let edge = Color::new(theme.gold.r, theme.gold.g, theme.gold.b, alpha);
         ui.plate(best_pr, bg, Some(edge));
@@ -1289,6 +1615,140 @@ mod tests {
                     let (_b, lbls) =
                         layout_labels(&build_inputs(Some(sel)), layout.map_rect, &measure);
                     assert_eq!(lbls[sel].mode, LabelMode::Full);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn test_layout_popups_avoid_labels_badges_and_popups_all_maps_viewports() {
+        let measure = |s: &str, sz: f32| -> f32 { s.chars().count() as f32 * (sz * 0.52) };
+        let viewports = [
+            (360.0, 780.0),
+            (412.0, 915.0),
+            (768.0, 1024.0),
+            (844.0, 390.0),
+            (1280.0, 800.0),
+        ];
+        let map_ids = [
+            MapId::Turku,
+            MapId::Aland,
+            MapId::HelsinkiPorvoo,
+            MapId::Kvarken,
+            MapId::Porvoo,
+            MapId::Pettu,
+            MapId::Random(4821),
+            MapId::Random(101),
+            MapId::Random(999),
+        ];
+
+        for (sw, sh) in viewports {
+            let dh = Layout::target_bottom_dock_h(sh, if sw < 620.0 { 88.0 } else if sh < 450.0 { 48.0 } else { 56.0 }, Phase::Produce, false, false, false);
+            let layout = Layout::compute(sw, sh, dh, None);
+            let phone = layout.map_rect.w < 620.0;
+            let label_px = if phone { 14.0 } else { 16.0 };
+            let badge_px = if phone { 15.0 } else { 16.0 };
+
+            for mid in map_ids {
+                let map = build_map(mid);
+                let (s0, s1) = map.starts[0];
+                let islands: Vec<(Vec2, f32)> = (0..map.len())
+                    .map(|id| {
+                        (
+                            layout.island_pos(&map, id, MapView::default()),
+                            layout.island_visual_radius(&map, id, MapView::default()),
+                        )
+                    })
+                    .collect();
+                let label_inputs: Vec<LabelInput> = map
+                    .islands
+                    .iter()
+                    .map(|d| LabelInput {
+                        id: d.id,
+                        pos: islands[d.id].0,
+                        radius: islands[d.id].1,
+                        size: d.size,
+                        name: d.name.clone(),
+                        short: d.short.clone(),
+                        badge_text: if d.id == s0 || d.id == s1 {
+                            format!("Y {}", d.size.neutral_garrison() + 1)
+                        } else {
+                            format!("· {}", d.size.neutral_garrison())
+                        },
+                        badge_font_px: badge_px,
+                        label_font_px: label_px,
+                        selected: false,
+                        focused: false,
+                        in_battle: false,
+                    })
+                    .collect();
+                let (badges, labels) = layout_labels(&label_inputs, layout.map_rect, &measure);
+
+                if mid == MapId::Pettu && (sw - 412.0).abs() < 0.1 {
+                    let bjorn = map
+                        .islands
+                        .iter()
+                        .position(|d| d.name == "Björnholma")
+                        .expect("Björnholma on Pettu");
+                    assert_eq!(labels[bjorn].mode, LabelMode::Full);
+                }
+
+                // Check both Round-1 start (2 producing islands) and crowded late-game (up to 12 producing islands)
+                let crowded_n = (map.len() * 3 / 4).min(14);
+                let crowded_ids: Vec<usize> = (0..crowded_n).collect();
+                for prod_ids in [&[s0, s1][..], &crowded_ids[..]] {
+                    let pop_inputs: Vec<PopupInput> = prod_ids
+                        .iter()
+                        .map(|&id| {
+                            let d = &map.islands[id];
+                            PopupInput {
+                                island: id,
+                                text: format!("+{} {}", d.size.production(), d.good.name()),
+                            }
+                        })
+                        .collect();
+                    let pop_rects = layout_popups(
+                        &pop_inputs,
+                        &islands,
+                        &badges,
+                        &labels,
+                        layout.map_rect,
+                        &measure,
+                    );
+                    assert_eq!(pop_rects.len(), pop_inputs.len());
+
+                    for (pi, &pr) in pop_rects.iter().enumerate() {
+                        assert!(
+                            inside_bounds(pr, layout.map_rect, 0.0),
+                            "{mid:?} {sw}x{sh}: popup {pi} outside map_rect: {pr:?} vs {:?}",
+                            layout.map_rect
+                        );
+                        for b in &badges {
+                            assert!(
+                                !rects_overlap(pr, b.rect, 0.0),
+                                "{mid:?} {sw}x{sh}: popup {pi} (island {}) overlaps badge {}",
+                                pop_inputs[pi].island,
+                                b.id
+                            );
+                        }
+                        for l in &labels {
+                            if l.mode != LabelMode::Hidden {
+                                assert!(
+                                    !rects_overlap(pr, l.rect, 0.0),
+                                    "{mid:?} {sw}x{sh}: popup {pi} (island {}) overlaps label {} ({})",
+                                    pop_inputs[pi].island,
+                                    l.id,
+                                    map.islands[l.id].name
+                                );
+                            }
+                        }
+                        for (pj, &other) in pop_rects.iter().enumerate().skip(pi + 1) {
+                            assert!(
+                                !rects_overlap(pr, other, 0.0),
+                                "{mid:?} {sw}x{sh}: popups {pi} and {pj} overlap"
+                            );
+                        }
+                    }
                 }
             }
         }

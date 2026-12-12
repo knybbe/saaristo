@@ -472,6 +472,33 @@ function assertSnapshotLabelsClean(snap, wantIslands, label) {
       }
     }
   }
+  if (Array.isArray(snap.popups)) {
+    for (let i = 0; i < snap.popups.length; i++) {
+      const p = snap.popups[i];
+      if (!rectInside(p, snap.map_rect)) {
+        throw new Error(`[${label}] popup ${i} (island ${p.island}) outside map_rect: ${JSON.stringify(p)} vs ${JSON.stringify(snap.map_rect)}`);
+      }
+      if (rectsIntersect(p, snap.top_rect) || rectsIntersect(p, snap.dock_rect)) {
+        throw new Error(`[${label}] popup ${i} (island ${p.island}) intersects top/dock`);
+      }
+      for (const b of snap.badges) {
+        if (rectsIntersect(p, b)) {
+          throw new Error(`[${label}] popup ${i} (island ${p.island}) overlaps badge ${b.id}`);
+        }
+      }
+      for (const l of shown) {
+        if (rectsIntersect(p, l)) {
+          const islName = snap.islands?.find(isl => isl.id === l.id)?.name || l.id;
+          throw new Error(`[${label}] popup ${i} (island ${p.island}) overlaps label ${islName} (${JSON.stringify(p)} vs ${JSON.stringify(l)})`);
+        }
+      }
+      for (let j = i + 1; j < snap.popups.length; j++) {
+        if (rectsIntersect(p, snap.popups[j])) {
+          throw new Error(`[${label}] popups ${i} and ${j} overlap`);
+        }
+      }
+    }
+  }
 }
 
 // ------------------------------------------------------------------ a11y
@@ -1762,6 +1789,16 @@ async function shotsSuite(browser, base) {
       const snap = await game.next(e => e.ev === 'snapshot' && e.phase === 'Produce', 'Produce', 5000, m);
       await game.waitForUi(u => u.phase === 'Produce', 'Produce UI');
       assertSnapshotLabelsClean(snap, snap.islands.length, label);
+      if (!Array.isArray(snap.popups) || snap.popups.length < 2) {
+        throw new Error(`[${label}] expected >= 2 Produce harvest popups, got ${JSON.stringify(snap.popups)}`);
+      }
+      if (mk === 'pettu') {
+        const bjornIsl = snap.islands.find(i => i.name === 'Björnholma');
+        const bjornLbl = bjornIsl && snap.labels.find(l => l.id === bjornIsl.id);
+        if (!bjornLbl || bjornLbl.mode === 'Hidden') {
+          throw new Error(`[${label}] Björnholma label hidden on Pettu: ${JSON.stringify(bjornLbl)}`);
+        }
+      }
       const outPath = join(SHOTS, `${label}.png`);
       const buf = await captureVerifiedShot(game, outPath, shotBuffers, label);
       stripBufs.push({ mk, buf });

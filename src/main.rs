@@ -18,8 +18,8 @@ use audio::{Audio, Sfx};
 use map::{DefenceBonus, Good, MapDef, MapId};
 use maps::build_map;
 use render::{
-    compute_lane_highlights, compute_map_labels, draw_map, ActionHighlight, FloatingPopup, Layout,
-    MapDrawState, MapView,
+    compute_lane_highlights, compute_map_labels, compute_map_popups, draw_map, ActionHighlight,
+    FloatingPopup, Layout, MapDrawState, MapView,
 };
 use sim::{
     plural, Action, AiDifficulty, BattleResult, GameState, MatchConfig, MatchOutcome, Phase,
@@ -768,6 +768,30 @@ impl App {
             ));
         }
 
+        let popup_rects = compute_map_popups(
+            &self.ui,
+            layout,
+            &self.gs.map,
+            self.view,
+            &self.popups,
+            &badges,
+            &labels,
+        );
+        let mut popups_json = String::with_capacity(popup_rects.len() * 48);
+        for (i, (pop, r)) in self.popups.iter().zip(popup_rects.iter()).enumerate() {
+            if i > 0 {
+                popups_json.push(',');
+            }
+            popups_json.push_str(&format!(
+                "{{\"island\":{},\"x\":{},\"y\":{},\"w\":{},\"h\":{}}}",
+                pop.island,
+                r.x.round() as i32,
+                r.y.round() as i32,
+                r.w.round() as i32,
+                r.h.round() as i32
+            ));
+        }
+
         let lanes_hl = compute_lane_highlights(&self.gs, self.selected);
         let mut lanes_json = String::new();
         for (i, hl) in lanes_hl.iter().enumerate() {
@@ -847,7 +871,7 @@ impl App {
         };
 
         self.debug_log(&format!(
-            "{{\"ev\":\"snapshot\",\"seed\":{},\"round\":{},\"max_rounds\":{},\"phase\":\"{}\",\"current\":{},\"current_kind\":\"{}\",\"marks\":{},\"goods\":[{},{},{}],\"prices\":[{},{},{}],\"sell_prices\":[{},{},{}],\"trends\":[\"{}\",\"{}\",\"{}\"],\"wealth\":[{}],\"islands\":[{}],\"labels\":[{}],\"badges\":[{}],\"lanes_hl\":[{}],\"map_rect\":{},\"top_rect\":{},\"dock_rect\":{},\"hud\":{{\"strip\":[{}],\"standings_open\":{}}},\"battle_rects\":{},\"result\":{},\"winner\":{},\"reason\":{}}}",
+            "{{\"ev\":\"snapshot\",\"seed\":{},\"round\":{},\"max_rounds\":{},\"phase\":\"{}\",\"current\":{},\"current_kind\":\"{}\",\"marks\":{},\"goods\":[{},{},{}],\"prices\":[{},{},{}],\"sell_prices\":[{},{},{}],\"trends\":[\"{}\",\"{}\",\"{}\"],\"wealth\":[{}],\"islands\":[{}],\"labels\":[{}],\"badges\":[{}],\"popups\":[{}],\"lanes_hl\":[{}],\"map_rect\":{},\"top_rect\":{},\"dock_rect\":{},\"hud\":{{\"strip\":[{}],\"standings_open\":{}}},\"battle_rects\":{},\"result\":{},\"winner\":{},\"reason\":{}}}",
             self.gs.seed,
             self.gs.round,
             self.gs.max_rounds,
@@ -871,6 +895,7 @@ impl App {
             isl_json,
             labels_json,
             badges_json,
+            popups_json,
             lanes_json,
             rect_json(layout.map_rect),
             rect_json(layout.top_rect),
