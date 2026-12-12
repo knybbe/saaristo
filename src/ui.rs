@@ -129,13 +129,13 @@ pub struct Ui {
     pub theme: Theme,
     pub p: Pointer,
     warmed_dpi: f32,
-    pub buttons: Vec<(String, Rect)>,
+    pub buttons: Vec<(String, Rect, bool)>,
 }
 
 /// Pre-rasterised character set — strictly every glyph drawn on the canvas.
 const GLYPHS: &str = " !\"#$%&'()*+,-./0123456789:;<=>?@ABCDEFGHIJKLMNOPQRSTUVWXYZ[\\]^_`abcdefghijklmnopqrstuvwxyz{|}~äöåÄÖÅ·";
 /// Logical CSS-px font sizes; `warm_fonts` pre-caches `(fs * dpi_scale).ceil()` to match macroquad's internal scaling.
-const FONT_SIZES: [u16; 4] = [14, 18, 26, 34];
+const FONT_SIZES: [u16; 6] = [12, 14, 16, 18, 24, 32];
 
 impl Ui {
     pub fn new() -> Self {
@@ -184,6 +184,15 @@ impl Ui {
 
     fn font_px(&self, size: f32) -> (u16, f32) {
         let want = size.max(8.0);
+        // On 1x DPI screens, fractional downscaling of the bitmap font drops 1-px stems;
+        // snap body sizes to exact 1.0x pre-warmed sizes unless `text_fit` shrinks below 11.5.
+        if self.dpi <= 1.25 && (11.5..=20.0).contains(&want) {
+            let snapped = FONT_SIZES
+                .into_iter()
+                .rfind(|&fs| fs as f32 <= want + 0.6)
+                .unwrap_or(12);
+            return (snapped, 1.0);
+        }
         let fs = FONT_SIZES
             .into_iter()
             .min_by(|&a, &b| (a as f32 - want).abs().partial_cmp(&(b as f32 - want).abs()).unwrap())
@@ -219,13 +228,38 @@ impl Ui {
     /// Draw text fitted within `max_w` so labels never clip or overflow on narrow screens.
     #[allow(clippy::too_many_arguments)]
     pub fn text_fit(&self, s: &str, x: f32, cy: f32, max_size: f32, max_w: f32, color: Color, align: Align) {
-        let w = self.text_size(s, max_size).x;
-        let size = if w > max_w && w > 1.0 {
-            (max_size * (max_w / w)).max(9.0)
-        } else {
-            max_size
-        };
+        let mut size = max_size;
+        for _ in 0..3 {
+            let w = self.text_size(s, size).x;
+            if w <= max_w || w <= 1.0 || size <= 9.0 {
+                break;
+            }
+            size = (size * (max_w / w) - 0.5).max(9.0);
+        }
         self.text(s, x, cy, size, color, align);
+    }
+
+    /// Draw word-wrapped left-aligned text (up to `max_lines`), returning the y center after the last line.
+    #[allow(clippy::too_many_arguments)]
+    pub fn text_wrap(&self, s: &str, x: f32, top_cy: f32, size: f32, max_w: f32, line_h: f32, max_lines: usize, color: Color) -> f32 {
+        let mut lines: Vec<String> = Vec::with_capacity(max_lines);
+        let mut cur = String::new();
+        for word in s.split_whitespace() {
+            let cand = if cur.is_empty() { word.to_string() } else { format!("{cur} {word}") };
+            if !cur.is_empty() && self.text_size(&cand, size).x > max_w && lines.len() + 1 < max_lines {
+                lines.push(cur);
+                cur = word.to_string();
+            } else {
+                cur = cand;
+            }
+        }
+        if !cur.is_empty() {
+            lines.push(cur);
+        }
+        for (i, line) in lines.iter().enumerate() {
+            self.text_fit(line, x, top_cy + i as f32 * line_h, size, max_w, color, Align::Left);
+        }
+        top_cy + lines.len() as f32 * line_h
     }
 
     pub fn panel(&self, r: Rect) {
@@ -243,11 +277,11 @@ impl Ui {
     }
 
     pub fn register_target(&mut self, id: &str, r: Rect) {
-        self.buttons.push((id.to_string(), r));
+        self.buttons.push((id.to_string(), r, true));
     }
 
     pub fn button_raw(&mut self, id: &str, r: Rect, enabled: bool, selected: bool, primary: bool) -> bool {
-        self.buttons.push((id.to_string(), r));
+        self.buttons.push((id.to_string(), r, enabled));
         let hot = enabled && self.hot(r);
         let pressed_inside = enabled && self.p.press_at.is_some_and(|s| r.contains(s));
         if self.p.pressed && self.hot(r) {

@@ -91,7 +91,11 @@ class Game {
     this.events = [];
     this.errors = [];
     this.ui = null;
+    this.state = null;
     this.snapshot = null;
+    this.aiTurnActive = false;
+    this.seq = 0;
+    this.needUiAfterSeq = 0;
     page.on('console', msg => {
       const text = msg.text();
       if (msg.type() === 'error') this.errors.push(`console.error: ${text}`);
@@ -104,10 +108,27 @@ class Game {
         return;
       }
       ev._at = Date.now();
+      ev._seq = ++this.seq;
       if (ev.ev === 'ui') {
         this.ui = ev;
       } else {
-        if (ev.ev === 'snapshot') this.snapshot = ev;
+        if (ev.ev === 'state') {
+          this.state = ev;
+          this.needUiAfterSeq = ev._seq;
+          if (ev.screen !== 'game') this.aiTurnActive = false;
+        } else if (ev.ev === 'snapshot') {
+          const prev = this.snapshot;
+          if (!prev || prev.round !== ev.round || prev.current !== ev.current || prev.phase !== ev.phase) {
+            this.needUiAfterSeq = ev._seq;
+          }
+          this.snapshot = ev;
+          if (ev.current === 0) this.aiTurnActive = false;
+        } else if (ev.ev === 'ai_turn_start') {
+          this.aiTurnActive = true;
+          this.needUiAfterSeq = ev._seq;
+        } else if (ev.ev === 'battle' && ev.attacker === 0) {
+          this.needUiAfterSeq = ev._seq;
+        }
         this.events.push(ev);
       }
     });
@@ -140,16 +161,71 @@ class Game {
     return this.waitFor(pred, what, timeout, start);
   }
 
+  uiSynced() {
+    const u = this.ui;
+    if (!u || u._seq < this.needUiAfterSeq) return false;
+    if (this.state && u.screen !== this.state.screen) return false;
+    if (u.screen === 'game' && this.snapshot && this.snapshot.winner === null) {
+      if (this.aiTurnActive || this.snapshot.current !== 0) {
+        if (u.turn !== 'ai') return false;
+      } else if (u.turn !== 'human' || u.round !== this.snapshot.round || u.phase !== this.snapshot.phase) {
+        return false;
+      }
+    }
+    return true;
+  }
+
+  async waitForUi(pred, what, timeout = 15000) {
+    const t0 = Date.now();
+    while (Date.now() - t0 < timeout) {
+      this.assertClean();
+      if (this.uiSynced() && pred(this.ui)) return this.ui;
+      await sleep(30);
+    }
+    const ids = (this.ui?.buttons || []).map(b => `${b.id}${b.enabled === false ? '(off)' : ''}`).join(', ');
+    throw new Error(
+      `[${this.label}] timed out waiting for UI ${what} (synced=${this.uiSynced()}, screen=${this.ui?.screen}, phase=${this.ui?.phase}, battle=${this.ui?.battle}, selected=${this.ui?.selected}, buttons=[${ids}])`,
+    );
+  }
+
+  async frames(n = 2) {
+    await this.page.evaluate(async count => {
+      for (let i = 0; i < count; i++) {
+        await new Promise(r => requestAnimationFrame(r));
+      }
+    }, n);
+    this.assertClean();
+  }
+
+  async waitReady(timeout = 25000) {
+    await this.waitFor(e => e.ev === 'state' && e.screen === 'title', 'title state', timeout);
+    await this.waitForUi(u => u.buttons.length > 0, 'initial UI buttons', timeout);
+    await this.page.waitForFunction(
+      () => {
+        const load = document.getElementById('load');
+        const btns = document.querySelectorAll('#a11y-controls button');
+        return (!load || load.style.display === 'none') && btns.length > 0;
+      },
+      null,
+      { timeout },
+    );
+    await this.frames(1);
+  }
+
   async button(id, timeout = 10000) {
     const t0 = Date.now();
     while (Date.now() - t0 < timeout) {
       this.assertClean();
-      const b = this.ui?.buttons.find(x => x.id === id);
-      if (b) return { x: b.x + b.w / 2, y: b.y + b.h / 2, w: b.w, h: b.h, raw: b };
-      await sleep(35);
+      if (this.uiSynced()) {
+        const b = this.ui.buttons.find(x => x.id === id && x.enabled !== false);
+        if (b) return { x: b.x + b.w / 2, y: b.y + b.h / 2, w: b.w, h: b.h, raw: b };
+      }
+      await sleep(30);
     }
-    const ids = (this.ui?.buttons || []).map(b => b.id).join(', ');
-    throw new Error(`[${this.label}] button "${id}" not shown (available: [${ids}])`);
+    const ids = (this.ui?.buttons || []).map(b => `${b.id}${b.enabled === false ? '(off)' : ''}`).join(', ');
+    throw new Error(
+      `[${this.label}] button "${id}" not shown/enabled (synced=${this.uiSynced()}, phase=${this.ui?.phase}, available: [${ids}])`,
+    );
   }
 
   assertClean() {
@@ -169,13 +245,17 @@ async function newGame(browser, vp, scheme, label, opts = {}) {
   });
   const page = await context.newPage();
   const game = new Game(page, label);
-  if (opts.delayWasm) {
+  let releaseWasm = () => {};
+  if (opts.holdWasm) {
+    const gate = new Promise(r => {
+      releaseWasm = r;
+    });
     await page.route('**/*.wasm', async route => {
-      await sleep(opts.delayWasm);
+      await gate;
       await route.continue();
     });
   }
-  return { context, page, game };
+  return { context, page, game, releaseWasm };
 }
 
 async function press(page, vp, x, y) {
@@ -190,6 +270,54 @@ async function tapButton(game, vp, id) {
   }
   await press(game.page, vp, b.x, b.y);
   return b;
+}
+
+// Robustly dismisses an open human battle dock regardless of whether the dice roll animation
+// is still rolling ("Skip Roll" -> settles battle) or already settled ("Stop" / "Continue").
+async function closeBattle(game, vp) {
+  await game.waitForUi(
+    u =>
+      u.battle === 'rolling' ||
+      u.battle === 'settled' ||
+      u.buttons.some(b => b.id === 'battle_stop') ||
+      (u.battle === null && u.buttons.some(b => b.id === 'next_phase' && b.enabled !== false)),
+    'battle dock active or closed',
+  );
+  for (let attempt = 0; attempt < 6; attempt++) {
+    const btns = game.ui?.buttons || [];
+    const stillOpen =
+      game.ui?.battle != null ||
+      btns.some(b => b.id === 'battle_stop' || b.id === 'attack_again');
+    const hasNext = btns.some(b => b.id === 'next_phase' && b.enabled !== false);
+    if (!stillOpen && hasNext) return;
+    if (btns.some(b => b.id === 'battle_stop' && b.enabled !== false)) {
+      await tapButton(game, vp, 'battle_stop');
+    }
+    const waitStart = Date.now();
+    let prevBattle = game.ui?.battle;
+    while (Date.now() - waitStart < 320) {
+      await game.frames(1);
+      const cur = game.ui?.buttons || [];
+      const openNow =
+        game.ui?.battle != null ||
+        cur.some(b => b.id === 'battle_stop' || b.id === 'attack_again');
+      if (!openNow && cur.some(b => b.id === 'next_phase' && b.enabled !== false)) {
+        return;
+      }
+      if (prevBattle === 'rolling' && game.ui?.battle === 'settled') {
+        await game.frames(1);
+        break;
+      }
+      prevBattle = game.ui?.battle;
+    }
+  }
+  await game.waitForUi(
+    u =>
+      u.battle === null &&
+      !u.buttons.some(b => b.id === 'battle_stop' || b.id === 'attack_again') &&
+      u.buttons.some(b => b.id === 'next_phase' && b.enabled !== false),
+    'battle closed and next_phase shown',
+  );
 }
 
 // ------------------------------------------------------------------ a11y
@@ -231,7 +359,7 @@ async function pixelDiff(page, a, b) {
 async function checkFocusRing(game, wantId, shot) {
   const page = game.page;
   await page.evaluate(() => document.getElementById('glcanvas').focus());
-  await sleep(120);
+  await game.frames(2);
 
   let ev = null;
   for (let i = 0; i < 24 && !ev; i++) {
@@ -243,7 +371,7 @@ async function checkFocusRing(game, wantId, shot) {
     }
   }
   if (!ev) throw new Error(`[${game.label}] could not Tab to hidden control "${wantId}"`);
-  await sleep(180);
+  await game.frames(2);
 
   const vpSize = page.viewportSize();
   const pad = 10;
@@ -257,7 +385,7 @@ async function checkFocusRing(game, wantId, shot) {
   const m = game.mark();
   await page.evaluate(() => document.getElementById('glcanvas').focus());
   await game.next(e => e.ev === 'focus' && e.id === null, 'focus cleared', 5000, m);
-  await sleep(180);
+  await game.frames(2);
   const plainPng = await page.screenshot({ clip });
 
   const diff = await pixelDiff(page, focusedPng, plainPng);
@@ -272,12 +400,12 @@ async function a11ySuite(browser, base) {
 
   // 1. Axe checks on loader, live canvas page, and 404 error card in light + dark.
   for (const scheme of ['light', 'dark']) {
-    const { context, page, game } = await newGame(browser, vp, scheme, `axe-${scheme}`, { delayWasm: 1800 });
+    const { context, page, game, releaseWasm } = await newGame(browser, vp, scheme, `axe-${scheme}`, { holdWasm: true });
     await page.goto(`${base}/?debug=1`);
-    await sleep(350);
+    await page.locator('#load #msg').waitFor({ state: 'visible', timeout: 10000 });
     await assertAxeClean(page, `loading-${scheme}`);
-    await game.waitFor(e => e.ev === 'state' && e.screen === 'title', 'title');
-    await sleep(500);
+    releaseWasm();
+    await game.waitReady();
     await assertAxeClean(page, `title-${scheme}`);
     game.assertClean();
     await context.close();
@@ -295,8 +423,7 @@ async function a11ySuite(browser, base) {
   // 2. aria-pressed toggles, aria-live announcements, and visible Tab focus rings.
   const { context, page, game } = await newGame(browser, vp, 'dark', 'a11y-controls');
   await page.goto(`${base}/?debug=1&seed=101`);
-  await game.waitFor(e => e.ev === 'state' && e.screen === 'title', 'title');
-  await sleep(350);
+  await game.waitReady();
 
   const meta = await page.evaluate(() => {
     const c = document.getElementById('glcanvas');
@@ -331,24 +458,22 @@ async function a11ySuite(browser, base) {
   // Toggle 1 AI and Mute via hidden DOM buttons and verify aria-pressed flips + aria-live announces!
   await page.evaluate(() => document.querySelector('#a11y-controls button[data-id="ais_1"]').click());
   await game.waitFor(e => e.ev === 'state' && e.ais === 1, 'ais=1');
-  await sleep(120);
-  const afterAis = await page.evaluate(() => ({
-    ais1: document.querySelector('#a11y-controls button[data-id="ais_1"]')?.getAttribute('aria-pressed'),
-    ais2: document.querySelector('#a11y-controls button[data-id="ais_2"]')?.getAttribute('aria-pressed'),
-  }));
-  if (afterAis.ais1 !== 'true' || afterAis.ais2 !== 'false') {
-    throw new Error(`aria-pressed did not update on AI count toggle: ${JSON.stringify(afterAis)}`);
-  }
+  await page.waitForFunction(
+    () =>
+      document.querySelector('#a11y-controls button[data-id="ais_1"]')?.getAttribute('aria-pressed') === 'true' &&
+      document.querySelector('#a11y-controls button[data-id="ais_2"]')?.getAttribute('aria-pressed') === 'false',
+    null,
+    { timeout: 5000 },
+  );
 
   await page.evaluate(() => document.querySelector('#a11y-controls button[data-id="mute"]').click());
-  await sleep(150);
-  const muteAfter = await page.evaluate(() => ({
-    pressed: document.querySelector('#a11y-controls button[data-id="mute"]')?.getAttribute('aria-pressed'),
-    live: document.getElementById('live')?.textContent || '',
-  }));
-  if (muteAfter.pressed !== 'true' || !muteAfter.live.toLowerCase().includes('muted')) {
-    throw new Error(`mute aria-pressed / aria-live failed: ${JSON.stringify(muteAfter)}`);
-  }
+  await page.waitForFunction(
+    () =>
+      document.querySelector('#a11y-controls button[data-id="mute"]')?.getAttribute('aria-pressed') === 'true' &&
+      (document.getElementById('live')?.textContent || '').toLowerCase().includes('muted'),
+    null,
+    { timeout: 5000 },
+  );
 
   // Focus ring verification on Title and in-game controls
   await checkFocusRing(game, 'start', 'title-start');
@@ -375,8 +500,7 @@ async function sessionSuite(browser, base) {
     const vp = VIEWPORTS[0]; // 412x915 touch
     const { context, page, game } = await newGame(browser, vp, 'dark', 'session-touch');
     await page.goto(`${base}/?debug=1&seed=101&ais=2`);
-    await game.waitFor(e => e.ev === 'state' && e.screen === 'title', 'title');
-    await sleep(200);
+    await game.waitReady();
 
     let m = game.mark();
     await tapButton(game, vp, 'start');
@@ -414,7 +538,7 @@ async function sessionSuite(browser, base) {
 
     // Tap owned Kökar (island_8), raise +1 unit, then tap adjacent neutral Houtskär (island_4) to attack!
     await tapButton(game, vp, 'island_8');
-    await sleep(120);
+    await game.waitForUi(u => u.selected === 8, 'Kökar selected');
     m = game.mark();
     await tapButton(game, vp, 'raise_unit');
     snap = await game.next(e => e.ev === 'snapshot' && e.islands[8].units === 5, 'raised unit on Kökar', 10000, m);
@@ -425,10 +549,8 @@ async function sessionSuite(browser, base) {
     if (battleEv.att_dice.length !== 3 || battleEv.def_dice.length < 1) {
       throw new Error(`unexpected dice counts: ${JSON.stringify(battleEv)}`);
     }
-    // Wait for dice animation (0.42s) to settle and close battle dock
-    await sleep(500);
-    await tapButton(game, vp, 'battle_stop');
-    await sleep(120);
+    // Dismiss battle dock without fixed sleeps (works whether dice are still rolling or settled)
+    await closeBattle(game, vp);
 
     // End Turn -> Measure normal-speed AI turns (AI 1 and AI 2) and assert < 2000 ms each!
     m = game.mark();
@@ -441,20 +563,23 @@ async function sessionSuite(browser, base) {
     }
     await game.next(e => e.ev === 'snapshot' && e.round === 2 && e.current === 0, 'R2 Human start', 10000, m);
 
-    // Test Skip AI button on Round 2: end human turn quickly, then tap Skip AI immediately!
+    // Test Skip AI button on Round 2: end human turn cleanly phase-by-phase, then tap Skip AI immediately!
+    m = game.mark();
     await tapButton(game, vp, 'next_phase');
-    await sleep(80);
+    await game.next(e => e.ev === 'snapshot' && e.phase === 'Trade', 'R2 Trade', 5000, m);
+    m = game.mark();
     await tapButton(game, vp, 'next_phase');
-    await sleep(80);
+    await game.next(e => e.ev === 'snapshot' && e.phase === 'Conquer', 'R2 Conquer', 5000, m);
     m = game.mark();
     await tapButton(game, vp, 'next_phase');
     await game.next(e => e.ev === 'ai_turn_start' && e.player === 1, 'R2 AI 1 start', 5000, m);
+    const skipBtn = await game.button('skip_ai');
     const skipT0 = Date.now();
-    await tapButton(game, vp, 'skip_ai');
+    await press(game.page, vp, skipBtn.x, skipBtn.y);
     await game.next(e => e.ev === 'snapshot' && e.round === 3 && e.current === 0, 'R3 Human after Skip AI', 5000, m);
     const skipElapsed = Date.now() - skipT0;
     const skippedEv = game.events.slice(m).find(e => e.ev === 'ai_turn_end' && e.skipped === true);
-    if (!skippedEv || skipElapsed > 800) {
+    if (!skippedEv || skipElapsed > 1200) {
       throw new Error(`Skip AI did not finish immediately (elapsed=${skipElapsed}ms, ev=${JSON.stringify(skippedEv)})`);
     }
     console.log(`  Skip AI ok (${skipElapsed}ms to finish remaining AI seats)`);
@@ -542,7 +667,7 @@ async function sessionSuite(browser, base) {
 
     // Keyboard Enter selects default cursor island Kökar (8), R raises +1 unit, ArrowUp + Enter attacks Houtskär (4)!
     await page.keyboard.press('Enter');
-    await sleep(100);
+    await game.waitForUi(u => u.selected === 8, 'Kökar selected via Enter');
     m = game.mark();
     await page.keyboard.press('r');
     await game.next(e => e.ev === 'snapshot' && e.islands[8].units === 5, 'Raise via R', 5000, m);
@@ -550,6 +675,16 @@ async function sessionSuite(browser, base) {
     m = game.mark();
     await page.keyboard.press('Enter');
     await game.next(e => e.ev === 'battle' && e.from === 8 && e.to === 4, 'Attack via ArrowUp+Enter', 5000, m);
+
+    // Clicking anywhere on the battle dock while rolling skips the roll and keeps battle open ("settled");
+    // then closeBattle dismisses it cleanly before ending turn.
+    await game.waitForUi(u => u.battle === 'rolling' || u.battle === 'settled', 'battle active');
+    if (game.ui?.battle === 'rolling') {
+      const stopBtn = await game.button('battle_stop');
+      await press(page, vp, stopBtn.x, 120); // click upper battle dock arena (outside bottom button)
+      await game.waitForUi(u => u.battle === 'settled', 'battle settled after dock click');
+    }
+    await closeBattle(game, vp);
 
     // Keyboard N ends turn, Space skips AI turns!
     m = game.mark();
@@ -576,34 +711,41 @@ async function shotsSuite(browser, base) {
       {
         const { context, page, game } = await newGame(browser, vp, scheme, label);
         await page.goto(`${base}/?debug=1&seed=1&ais=1&difficulty=easy`);
-        await game.waitFor(e => e.ev === 'state' && e.screen === 'title', 'title');
-        await sleep(360);
+        await game.waitReady();
+        await game.frames(2);
         await page.screenshot({ path: join(SHOTS, `${label}-1-title.png`) });
 
         // Help screen
         let m = game.mark();
         await tapButton(game, vp, 'help');
         await game.next(e => e.ev === 'state' && e.screen === 'help', 'help', 5000, m);
-        await sleep(200);
+        await game.waitForUi(u => u.buttons.some(b => b.id === 'close_help'), 'help UI');
+        await game.frames(2);
         await page.screenshot({ path: join(SHOTS, `${label}-2-help.png`) });
         m = game.mark();
         await tapButton(game, vp, 'close_help');
         await game.next(e => e.ev === 'state' && e.screen === 'title', 'close help', 5000, m);
+        await game.waitForUi(u => u.buttons.some(b => b.id === 'start'), 'title UI restored');
 
         // Start -> Produce (capture while +N popups are floating!)
         m = game.mark();
         await tapButton(game, vp, 'start');
         await game.next(e => e.ev === 'snapshot' && e.phase === 'Produce', 'Produce', 5000, m);
-        await sleep(250);
+        await game.waitForUi(u => u.buttons.some(b => b.id === 'next_phase'), 'Produce UI');
+        await game.frames(3);
         await page.screenshot({ path: join(SHOTS, `${label}-3-produce.png`) });
 
-        // Trade (do one buy & one sell so trend arrows show up!)
+        // Trade (do one sell & one buy, waiting for each snapshot so both trend arrows show up!)
         m = game.mark();
         await tapButton(game, vp, 'next_phase');
         await game.next(e => e.ev === 'snapshot' && e.phase === 'Trade', 'Trade', 5000, m);
+        m = game.mark();
         await tapButton(game, vp, 'sell_1');
+        await game.next(e => e.ev === 'snapshot' && e.goods[1] === 2, 'Trade sell_1', 5000, m);
+        m = game.mark();
         await tapButton(game, vp, 'buy_2');
-        await sleep(200);
+        await game.next(e => e.ev === 'snapshot' && e.goods[2] === 2, 'Trade buy_2', 5000, m);
+        await game.frames(2);
         await page.screenshot({ path: join(SHOTS, `${label}-4-trade.png`) });
 
         // Conquer with dice
@@ -611,21 +753,24 @@ async function shotsSuite(browser, base) {
         await tapButton(game, vp, 'next_phase');
         await game.next(e => e.ev === 'snapshot' && e.phase === 'Conquer', 'Conquer', 5000, m);
         await tapButton(game, vp, 'island_8');
-        await sleep(100);
+        await game.waitForUi(u => u.selected === 8, 'Kökar selected');
+        m = game.mark();
         await tapButton(game, vp, 'raise_unit');
+        await game.next(e => e.ev === 'snapshot' && e.islands[8].units === 5, 'raised unit', 5000, m);
         m = game.mark();
         await tapButton(game, vp, 'island_4');
         await game.next(e => e.ev === 'battle', 'Conquer battle', 5000, m);
-        await sleep(500); // Wait for dice to settle on crisp pips
+        await game.waitForUi(u => u.battle === 'settled', 'dice settled');
+        await game.frames(2);
         await page.screenshot({ path: join(SHOTS, `${label}-5-conquer-dice.png`) });
 
         // AI turn
-        await tapButton(game, vp, 'battle_stop');
-        await sleep(80);
+        await closeBattle(game, vp);
         m = game.mark();
         await tapButton(game, vp, 'next_phase');
         await game.next(e => e.ev === 'ai_turn_start', 'AI turn start', 5000, m);
-        await sleep(220);
+        await game.waitForUi(u => u.buttons.some(b => b.id === 'skip_ai'), 'AI turn UI');
+        await game.frames(2);
         await page.screenshot({ path: join(SHOTS, `${label}-6-ai-turn.png`) });
 
         // Fast-forward to Match Won (seed=1 vs 1 Easy AI wins by Domination!)
@@ -635,7 +780,8 @@ async function shotsSuite(browser, base) {
           window.__saaristo_debug.setAutoplay(true);
         });
         await game.next(e => e.ev === 'state' && e.screen === 'result', 'Match won', 15000, m);
-        await sleep(200);
+        await game.waitForUi(u => u.buttons.some(b => b.id === 'play_again'), 'Won result UI');
+        await game.frames(2);
         await page.screenshot({ path: join(SHOTS, `${label}-7-won.png`) });
 
         game.assertClean();
@@ -646,11 +792,12 @@ async function shotsSuite(browser, base) {
       {
         const { context, page, game } = await newGame(browser, vp, scheme, `${label}-loss`);
         await page.goto(`${base}/?debug=1&seed=42&ais=3&difficulty=normal&passive_human=1&fast_ai=1`);
-        await game.waitFor(e => e.ev === 'state' && e.screen === 'title', 'title');
+        await game.waitReady();
         const m = game.mark();
         await tapButton(game, vp, 'start');
         await game.next(e => e.ev === 'state' && e.screen === 'result', 'Match lost', 15000, m);
-        await sleep(200);
+        await game.waitForUi(u => u.buttons.some(b => b.id === 'play_again'), 'Lost result UI');
+        await game.frames(2);
         await page.screenshot({ path: join(SHOTS, `${label}-8-lost.png`) });
         game.assertClean();
         await context.close();

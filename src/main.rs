@@ -236,7 +236,7 @@ impl App {
             macroquad::input::utils::register_input_subscriber()
         };
 
-        let app = App {
+        let mut app = App {
             ui: Ui::new(),
             input_sub,
             touch_mode: false,
@@ -282,10 +282,11 @@ impl App {
         }
     }
 
-    fn log_state(&self) {
+    fn log_state(&mut self) {
         if !self.debug {
             return;
         }
+        self.last_ui_sig.clear();
         let scr = if self.help_open {
             "help"
         } else {
@@ -500,6 +501,9 @@ impl App {
                         t: 1.0,
                     });
                     if self.debug {
+                        if b.attacker == 0 {
+                            self.last_ui_sig.clear();
+                        }
                         let ad: Vec<String> = b.att_dice.iter().map(|d| d.to_string()).collect();
                         let dd: Vec<String> = b.def_dice.iter().map(|d| d.to_string()).collect();
                         self.debug_log(&format!(
@@ -1014,9 +1018,13 @@ impl App {
                     }
                 }
                 ACT_BATTLE_STOP => {
-                    if let Some(b) = self.battle.take() {
-                        if b.res.conquered {
-                            self.selected = Some(b.res.to);
+                    if let Some(b) = &mut self.battle {
+                        if b.roll_t > 0.0 {
+                            b.roll_t = 0.0;
+                        } else if let Some(done) = self.battle.take() {
+                            if done.res.conquered {
+                                self.selected = Some(done.res.to);
+                            }
                         }
                     }
                 }
@@ -1457,6 +1465,34 @@ impl App {
         self.ui.text(&ver, vx + 2.0, vy, 12.5, self.ui.theme.ink_dim, Align::Left);
     }
 
+    fn poll_map_tap(&mut self) {
+        if self.screen != Screen::Game || self.help_open || !self.ui.p.released || self.ui.p.consumed {
+            return;
+        }
+        let layout = self.current_layout();
+        if !layout.map_rect.contains(self.ui.p.pos) {
+            return;
+        }
+        let Some(start_pos) = self.ui.p.press_at else { return };
+        if !layout.map_rect.contains(start_pos) {
+            return;
+        }
+        let mut best: Option<(usize, f32)> = None;
+        for id in 0..ISLAND_COUNT {
+            let hr = layout.island_hit_rect(id);
+            if hr.contains(self.ui.p.pos) && hr.contains(start_pos) {
+                let d = layout.island_pos(id).distance(self.ui.p.pos);
+                if best.is_none_or(|(_, bd)| d < bd) {
+                    best = Some((id, d));
+                }
+            }
+        }
+        if let Some((id, _)) = best {
+            self.ui.p.consumed = true;
+            self.on_island_tap(id);
+        }
+    }
+
     fn draw_game(&mut self) {
         let layout = self.current_layout();
         let focused_id = self.focused_control_id();
@@ -1466,7 +1502,6 @@ impl App {
             .and_then(|n| n.parse::<usize>().ok());
 
         // 1. Sea & archipelago map (strictly inside `layout.map_rect`)
-        let mut clicked_island: Option<usize> = None;
         {
             let st = MapDrawState {
                 gs: &self.gs,
@@ -1480,40 +1515,11 @@ impl App {
             draw_map(&mut self.ui, &layout, &st);
         }
 
-        // Check island tap hits (only inside `layout.map_rect` so HUD/dock clicks never bleed through).
-        if self.ui.p.released
-            && !self.ui.p.consumed
-            && !self.help_open
-            && layout.map_rect.contains(self.ui.p.pos)
-        {
-            if let Some(start_pos) = self.ui.p.press_at {
-                if layout.map_rect.contains(start_pos) {
-                    // Pick nearest island whose hit rect contains both press and release.
-                    let mut best: Option<(usize, f32)> = None;
-                    for id in 0..ISLAND_COUNT {
-                        let hr = layout.island_hit_rect(id);
-                        if hr.contains(self.ui.p.pos) && hr.contains(start_pos) {
-                            let d = layout.island_pos(id).distance(self.ui.p.pos);
-                            if best.is_none_or(|(_, bd)| d < bd) {
-                                best = Some((id, d));
-                            }
-                        }
-                    }
-                    clicked_island = best.map(|(i, _)| i);
-                }
-            }
-        }
-
         // 2. Top HUD bar (`layout.top_rect`)
         self.draw_top_bar(&layout);
 
         // 3. Dock panel (`layout.dock_rect` — right side on landscape/desktop, bottom on portrait)
         self.draw_dock(&layout);
-
-        // Apply deferred island tap after UI widgets have had first priority.
-        if let Some(id) = clicked_island {
-            self.on_island_tap(id);
-        }
     }
 
     fn draw_top_bar(&mut self, layout: &Layout) {
@@ -1623,6 +1629,49 @@ impl App {
         }
     }
 
+    /// Compact live faction standings panel shown in tall side docks so desktop space is informative.
+    fn draw_standings_box(&self, ix: f32, top_y: f32, iw: f32, bottom_limit: f32) {
+        let rows = self.gs.players.len() as f32;
+        let needed = 24.0 + rows * 30.0;
+        if bottom_limit - top_y < needed + 8.0 {
+            return;
+        }
+        let theme = self.ui.theme;
+        self.ui.text("ARCHIPELAGO STANDINGS", ix, top_y + 8.0, 12.0, theme.ink_dim, Align::Left);
+        let mut order: Vec<u8> = self.gs.players.iter().map(|p| p.id).collect();
+        order.sort_by_key(|&a| std::cmp::Reverse(self.gs.wealth(a)));
+        let mut y = top_y + 22.0;
+        for pid in order {
+            let p = &self.gs.players[pid as usize];
+            let rr = Rect::new(ix, y, iw, 26.0);
+            self.ui.card(rr);
+            draw_rectangle(rr.x, rr.y, 5.0, rr.h, theme.player_color(Some(pid)));
+            let left = format!("[{}] {}", p.badge, p.name);
+            let right = if p.eliminated {
+                "Eliminated".to_string()
+            } else {
+                format!(
+                    "{} isl · {}u · {}m",
+                    self.gs.owned_count(pid),
+                    self.gs.total_units(pid),
+                    self.gs.wealth(pid)
+                )
+            };
+            self.ui.text(&left, rr.x + 11.0, rr.y + rr.h * 0.5, 12.5, theme.ink, Align::Left);
+            let lw = self.ui.text_size(&left, 12.5).x;
+            self.ui.text_fit(
+                &right,
+                rr.right() - 8.0,
+                rr.y + rr.h * 0.5,
+                12.5,
+                (rr.w - lw - 26.0).max(80.0),
+                if p.eliminated { theme.ink_dim } else { theme.ink },
+                Align::Right,
+            );
+            y += 30.0;
+        }
+    }
+
     fn draw_dock_ai(&mut self, dr: Rect) {
         let theme = self.ui.theme;
         let pad = 12.0;
@@ -1635,7 +1684,7 @@ impl App {
             &format!("[{}] {} is playing ({})", cur.badge, cur.name, self.gs.phase.name()),
             ix,
             dr.y + 22.0,
-            16.5,
+            16.0,
             iw,
             col,
             Align::Left,
@@ -1646,17 +1695,20 @@ impl App {
             .as_ref()
             .map(|s| s.status.as_str())
             .unwrap_or("Planning moves...");
-        self.ui.text_fit(status, ix, dr.y + 50.0, 14.5, iw, theme.ink, Align::Left);
+        self.ui.text_fit(status, ix, dr.y + 48.0, 14.0, iw, theme.ink, Align::Left);
 
+        let mut after_y = dr.y + 68.0;
         if let Some(b) = self.ai_step.as_ref().and_then(|s| s.last_battle.as_ref()) {
             let sum = format!(
                 "Battle: {} vs {} -> att -{}, def -{}",
                 ISLANDS[b.from].name, ISLANDS[b.to].name, b.att_loss, b.def_loss
             );
-            self.ui.text_fit(&sum, ix, dr.y + 74.0, 13.5, iw, theme.ink_dim, Align::Left);
+            self.ui.text_fit(&sum, ix, dr.y + 72.0, 13.5, iw, theme.ink_dim, Align::Left);
+            after_y = dr.y + 92.0;
         }
 
         let skip_r = Rect::new(ix, dr.bottom() - 48.0 - 10.0, iw, 48.0);
+        self.draw_standings_box(ix, after_y + 8.0, iw, skip_r.y - 10.0);
         if self.ui.button_primary("skip_ai", skip_r, "Skip AI (Space)", true) {
             self.skip_all_ai_turns();
         }
@@ -1676,7 +1728,12 @@ impl App {
             Some(d) => self.gs.players[d as usize].name.as_str(),
             None => "Neutral",
         };
-        let header = if !rolling && res.conquered {
+        let header = if rolling {
+            format!(
+                "Battle: {} vs {} ({})",
+                ISLANDS[res.from].name, ISLANDS[res.to].name, def_name
+            )
+        } else if res.conquered {
             format!("CONQUERED {}!", ISLANDS[res.to].name)
         } else {
             format!(
@@ -1693,14 +1750,20 @@ impl App {
         } else {
             theme.ink
         };
-        self.ui.text_fit(&header, ix, dr.y + 20.0, 16.0, iw, h_col, Align::Left);
+        self.ui.text_fit(&header, ix, dr.y + 19.0, 16.0, iw, h_col, Align::Left);
 
-        // Big graphical dice arena between header and bottom buttons!
+        // Cohesive bounded dice arena card so ATK/DEF labels, dice, and status stay tightly grouped on all screens.
         let btn_y = dr.bottom() - 46.0 - 10.0;
-        let arena_top = dr.y + 36.0;
-        let arena_h = (btn_y - arena_top - 8.0).max(56.0);
-        let die_s = (arena_h * 0.56).clamp(32.0, 44.0).min((iw - 60.0) / 5.2);
-        let die_y = (arena_top + (arena_h - die_s) * 0.45).round();
+        let arena_top = dr.y + 33.0;
+        let arena_h = (btn_y - arena_top - 8.0).clamp(96.0, 124.0);
+        let arena_r = Rect::new(ix, arena_top, iw, arena_h);
+        self.ui.card(arena_r);
+
+        let pad_in = 10.0;
+        let ax = arena_r.x + pad_in;
+        let aw = arena_r.w - pad_in * 2.0;
+        let die_s = ((arena_h - 60.0) * 0.92).clamp(32.0, 40.0).min((aw - 48.0) / 5.2);
+        let die_y = (arena_top + 21.0).round();
 
         let att_fill = theme.player_color(Some(res.attacker));
         let def_fill = theme.player_color(res.defender);
@@ -1711,70 +1774,96 @@ impl App {
         let def_n = res.def_dice.len();
         let gap = 7.0;
 
-        self.ui.text("ATK", ix, arena_top + 10.0, 12.0, theme.ink_dim, Align::Left);
-        self.ui.text("DEF", ix + iw, arena_top + 10.0, 12.0, theme.ink_dim, Align::Right);
+        self.ui.text("ATK", ax, arena_top + 11.0, 12.0, theme.ink_dim, Align::Left);
+        self.ui.text("DEF", ax + aw, arena_top + 11.0, 12.0, theme.ink_dim, Align::Right);
 
         for (i, &val) in res.att_dice.iter().enumerate() {
             let shown = if rolling { ((tick.wrapping_add(i as u8 * 2)) % 6) + 1 } else { val };
-            let r = Rect::new(ix + i as f32 * (die_s + gap), die_y, die_s, die_s);
+            let r = Rect::new(ax + i as f32 * (die_s + gap), die_y, die_s, die_s);
             draw_die(r, shown, att_fill, white, white);
         }
 
         for (i, &val) in res.def_dice.iter().enumerate() {
             let shown = if rolling { ((tick.wrapping_add(i as u8 * 3 + 1)) % 6) + 1 } else { val };
-            let rx = ix + iw - (def_n - i) as f32 * die_s - (def_n - 1 - i) as f32 * gap;
+            let rx = ax + aw - (def_n - i) as f32 * die_s - (def_n - 1 - i) as f32 * gap;
             let r = Rect::new(rx, die_y, die_s, die_s);
             draw_die(r, shown, def_fill, white, white);
         }
 
-        // Loss summary in the center / below dice once settled
-        let summary = if rolling {
-            "Rolling dice... (tap to skip)".to_string()
+        let can_again = !res.conquered && self.gs.islands[res.from].units >= 2;
+        let (summary, sub_note) = if rolling {
+            (
+                "Rolling dice... tap dock to reveal".to_string(),
+                "Battle stays open until Stop / Continue",
+            )
+        } else if res.conquered {
+            (
+                format!("You: -{}   |   Defender: -{}", res.att_loss, res.def_loss),
+                "Island captured · tap Continue below",
+            )
+        } else if can_again {
+            (
+                format!("You: -{}   |   Defender: -{}", res.att_loss, res.def_loss),
+                "Choose Stop or Attack Again below",
+            )
         } else {
-            format!("You: -{}   |   Defender: -{}", res.att_loss, res.def_loss)
+            (
+                format!("You: -{}   |   Defender: -{}", res.att_loss, res.def_loss),
+                "1 unit left on origin · tap Continue",
+            )
         };
+        let sum_y = (die_y + die_s + 14.0).min(arena_r.bottom() - 22.0);
+        self.ui.text_fit(&summary, dr.x + dr.w * 0.5, sum_y, 13.5, aw, theme.ink, Align::Center);
         self.ui.text_fit(
-            &summary,
+            sub_note,
             dr.x + dr.w * 0.5,
-            (die_y + die_s + 13.0).min(btn_y - 8.0),
-            13.5,
-            iw,
-            theme.ink,
+            (sum_y + 16.0).min(arena_r.bottom() - 7.0),
+            12.0,
+            aw,
+            theme.ink_dim,
             Align::Center,
         );
 
-        // Action buttons
+        self.draw_standings_box(ix, arena_r.bottom() + 12.0, iw, btn_y - 10.0);
+
+        // Action buttons: while rolling, tapping "Skip Roll" OR anywhere on the battle dock skips the roll
+        // and reveals the settled result without closing the battle.
         if rolling {
             let sr = Rect::new(ix, btn_y, iw, 46.0);
-            if self.ui.button("battle_stop", sr, "Skip Roll", true) {
+            let skip_clicked = self.ui.button("battle_stop", sr, "Skip Roll", true);
+            if self.ui.p.pressed && dr.contains(self.ui.p.pos) {
+                self.ui.p.consumed = true;
+            }
+            let dock_tapped = self.ui.p.released
+                && dr.contains(self.ui.p.pos)
+                && self.ui.p.press_at.is_some_and(|s| dr.contains(s));
+            if skip_clicked || dock_tapped {
+                self.audio.play(Sfx::Click);
                 if let Some(b) = &mut self.battle {
                     b.roll_t = 0.0;
                 }
             }
+        } else if can_again {
+            let bw = ((iw - 10.0) * 0.5).floor();
+            let stop_r = Rect::new(ix, btn_y, bw, 46.0);
+            let again_r = Rect::new(stop_r.right() + 10.0, btn_y, iw - bw - 10.0, 46.0);
+            if self.ui.button("battle_stop", stop_r, "Stop", true) {
+                self.battle = None;
+            }
+            if self.ui.button_primary("attack_again", again_r, "Attack Again", true) {
+                self.battle = None;
+                self.apply_player_action(Action::Attack {
+                    from: res.from,
+                    to: res.to,
+                });
+            }
         } else {
-            let can_again = !res.conquered && self.gs.islands[res.from].units >= 2;
-            if can_again {
-                let bw = ((iw - 10.0) * 0.5).floor();
-                let stop_r = Rect::new(ix, btn_y, bw, 46.0);
-                let again_r = Rect::new(stop_r.right() + 10.0, btn_y, iw - bw - 10.0, 46.0);
-                if self.ui.button("battle_stop", stop_r, "Stop", true) {
-                    self.battle = None;
-                }
-                if self.ui.button_primary("attack_again", again_r, "Attack Again", true) {
-                    self.battle = None;
-                    self.apply_player_action(Action::Attack {
-                        from: res.from,
-                        to: res.to,
-                    });
-                }
-            } else {
-                let done_r = Rect::new(ix, btn_y, iw, 46.0);
-                if self.ui.button_primary("battle_stop", done_r, "Continue", true) {
-                    let conquered_to = res.conquered.then_some(res.to);
-                    self.battle = None;
-                    if let Some(cid) = conquered_to {
-                        self.selected = Some(cid);
-                    }
+            let done_r = Rect::new(ix, btn_y, iw, 46.0);
+            if self.ui.button_primary("battle_stop", done_r, "Continue", true) {
+                let conquered_to = res.conquered.then_some(res.to);
+                self.battle = None;
+                if let Some(cid) = conquered_to {
+                    self.selected = Some(cid);
                 }
             }
         }
@@ -1799,7 +1888,7 @@ impl App {
                 yields[0], yields[1], yields[2]
             ),
             ix,
-            dr.y + 22.0,
+            dr.y + 19.0,
             15.5,
             iw,
             theme.ink,
@@ -1826,9 +1915,44 @@ impl App {
         } else {
             "Tap any island to inspect, or proceed to the market.".to_string()
         };
-        self.ui.text_fit(&sub, ix, dr.y + 48.0, 13.5, iw, theme.ink_dim, Align::Left);
+        let after_tip = self.ui.text_wrap(&sub, ix, dr.y + 40.0, 13.5, iw, 17.0, 2, theme.ink_dim);
 
         let next_r = Rect::new(ix, dr.bottom() - 48.0 - 10.0, iw, 48.0);
+
+        // Resource harvest & stockpile summary cards fill the Produce dock cleanly on phones & desktop.
+        let cards_top = (after_tip + 2.0).max(dr.y + 62.0);
+        let cards_h = (next_r.y - cards_top - 10.0).min(56.0);
+        if cards_h >= 40.0 {
+            let cgap = 8.0;
+            let cw = ((iw - cgap * 2.0) / 3.0).floor();
+            for (i, g) in Good::ALL.into_iter().enumerate() {
+                let cr = Rect::new(ix + i as f32 * (cw + cgap), cards_top, cw, cards_h);
+                self.ui.card(cr);
+                let top_cy = cr.y + cards_h * 0.34;
+                let bot_cy = cr.y + cards_h * 0.72;
+                draw_good_icon(g, cr.x + 12.0, top_cy, 6.0, theme.dark);
+                self.ui.text_fit(
+                    &format!("{} +{}", g.name(), yields[i]),
+                    cr.x + 23.0,
+                    top_cy,
+                    12.5,
+                    (cw - 27.0).max(32.0),
+                    if yields[i] > 0 { theme.green } else { theme.ink_dim },
+                    Align::Left,
+                );
+                self.ui.text_fit(
+                    &format!("Stock: {}", self.gs.players[0].goods[i]),
+                    cr.x + 10.0,
+                    bot_cy,
+                    12.5,
+                    (cw - 16.0).max(36.0),
+                    theme.ink,
+                    Align::Left,
+                );
+            }
+            self.draw_standings_box(ix, cards_top + cards_h + 14.0, iw, next_r.y - 10.0);
+        }
+
         if self.ui.button_primary("next_phase", next_r, self.gs.phase.next_label(), true) {
             self.apply_player_action(Action::NextPhase);
         }
@@ -1885,6 +2009,9 @@ impl App {
             }
         }
 
+        let rows_bottom = rows_top + 3.0 * row_h + 2.0 * row_gap;
+        self.draw_standings_box(ix, rows_bottom + 16.0, iw, next_y - 10.0);
+
         let next_r = Rect::new(ix, next_y, iw, next_h);
         if self.ui.button_primary("next_phase", next_r, self.gs.phase.next_label(), true) {
             self.apply_player_action(Action::NextPhase);
@@ -1930,7 +2057,7 @@ impl App {
             if self.gs.islands[sel].units >= 2 {
                 "Tap red lane to attack, green lane to move 1 unit.".to_string()
             } else if can_afford {
-                "1 unit here — raise +1 unit so you can attack!".to_string()
+                "1 unit here - raise +1 unit so you can attack!".to_string()
             } else {
                 "1 unit must stay on garrison. Select an island with 2+ units.".to_string()
             }
@@ -1944,12 +2071,13 @@ impl App {
         } else {
             theme.ink_dim
         };
-        self.ui.text_fit(&line2, ix, dr.y + 44.0, 13.5, iw, l2_col, Align::Left);
+        let after_hint = self.ui.text_wrap(&line2, ix, dr.y + 42.0, 13.5, iw, 17.0, 2, l2_col);
 
         let raise_label = "+1 Unit (1T 1F 1W)";
         if side_dock {
             let next_r = Rect::new(ix, dr.bottom() - 48.0 - 10.0, iw, 48.0);
             let raise_r = Rect::new(ix, next_r.y - 48.0 - 10.0, iw, 48.0);
+            self.draw_standings_box(ix, after_hint + 10.0, iw, raise_r.y - 10.0);
             if self.ui.button("raise_unit", raise_r, raise_label, can_raise) {
                 if let Some(sel) = own_selected {
                     self.apply_player_action(Action::RaiseUnit { island: sel });
@@ -2008,19 +2136,15 @@ impl App {
 
         let cw = (sw - 24.0).min(if short { 540.0 } else { 440.0 });
         let rows = self.gs.players.len() as f32;
-        let ch = (if short {
-            168.0 + rows * 30.0
-        } else {
-            218.0 + rows * 38.0
-        })
-        .min(sh - 16.0);
+        let row_h = if short { 28.0 } else { 36.0 };
+        let ch = ((if short { 136.0 } else { 164.0 }) + rows * row_h).min(sh - 16.0);
         let card = Rect::new(((sw - cw) * 0.5).round(), ((sh - ch) * 0.5).round(), cw, ch);
         self.ui.panel(card);
 
         let pad = 18.0;
         let ix = card.x + pad;
         let iw = card.w - pad * 2.0;
-        let mut y = card.y + if short { 24.0 } else { 32.0 };
+        let mut y = card.y + if short { 22.0 } else { 30.0 };
 
         let headline = if won { "VICTORY!" } else { "DEFEAT" };
         let h_col = if won {
@@ -2028,18 +2152,17 @@ impl App {
         } else {
             self.ui.theme.red
         };
-        self.ui.text(
-            headline,
-            card.x + card.w * 0.5,
-            y,
-            if short { 24.0 } else { 30.0 },
-            h_col,
-            Align::Center,
-        );
+        let h_sz = if short { 24.0 } else { 30.0 };
         if won && self.new_best {
-            self.ui.pill("NEW BEST", card.right() - pad, y, 11.0, Align::Right);
+            let hw = self.ui.text_size(headline, h_sz).x;
+            let pw = self.ui.text_size("NEW BEST", 11.5).x + 11.5 * 1.3;
+            let hx = card.x + (card.w - (hw + 10.0 + pw)) * 0.5;
+            self.ui.text(headline, hx, y, h_sz, h_col, Align::Left);
+            self.ui.pill("NEW BEST", hx + hw + 10.0, y, 11.5, Align::Left);
+        } else {
+            self.ui.text(headline, card.x + card.w * 0.5, y, h_sz, h_col, Align::Center);
         }
-        y += if short { 22.0 } else { 28.0 };
+        y += if short { 20.0 } else { 26.0 };
 
         let wname = &self.gs.players[outcome.winner as usize].name;
         let reason_txt = if outcome.reason == WinReason::Domination
@@ -2058,18 +2181,17 @@ impl App {
             &sub,
             card.x + card.w * 0.5,
             y,
-            14.5,
+            14.0,
             iw,
             self.ui.theme.ink_dim,
             Align::Center,
         );
-        y += if short { 20.0 } else { 26.0 };
+        y += if short { 18.0 } else { 24.0 };
 
         // Standings sorted by wealth descending
         let mut order: Vec<u8> = self.gs.players.iter().map(|p| p.id).collect();
         order.sort_by_key(|&a| std::cmp::Reverse(self.gs.wealth(a)));
 
-        let row_h = if short { 28.0 } else { 34.0 };
         for (rank, pid) in order.into_iter().enumerate() {
             let p = &self.gs.players[pid as usize];
             let rr = Rect::new(ix, y, iw, row_h - 4.0);
@@ -2081,19 +2203,20 @@ impl App {
             let left = format!("{}. [{}] {}", rank + 1, p.badge, p.name);
             let right = format!("{isl_n} isl · {}m cash · {w}m wealth", p.marks);
             self.ui.text(&left, rr.x + 14.0, rr.y + rr.h * 0.5, 14.0, self.ui.theme.ink, Align::Left);
+            let left_w = self.ui.text_size(&left, 14.0).x;
             self.ui.text_fit(
                 &right,
                 rr.right() - 10.0,
                 rr.y + rr.h * 0.5,
-                13.5,
-                iw * 0.62,
-                self.ui.theme.ink_dim,
+                14.0,
+                (rr.w - left_w - 30.0).max(110.0),
+                self.ui.theme.ink,
                 Align::Right,
             );
             y += row_h;
         }
 
-        let btn_y = card.bottom() - 46.0 - 14.0;
+        let btn_y = card.bottom() - 46.0 - if short { 12.0 } else { 14.0 };
         let gap = 10.0;
         let title_w = (iw * 0.38).floor();
         let again_w = iw - title_w - gap;
@@ -2166,11 +2289,31 @@ impl App {
         }
     }
 
-    fn draw_focus_and_emit_telemetry(&mut self) {
+    fn ui_state_key(&self) -> (&'static str, u32, usize, bool, &'static str, &'static str, Option<usize>) {
+        let scr = if self.help_open {
+            "help"
+        } else {
+            match self.screen {
+                Screen::Title => "title",
+                Screen::Game => "game",
+                Screen::Result => "result",
+            }
+        };
+        let is_ai = self.gs.current != 0 || self.autoplay;
+        let phase = if is_ai { "AI" } else { self.gs.phase.name() };
+        let battle = match &self.battle {
+            None => "null",
+            Some(b) if b.roll_t > 0.0 => "\"rolling\"",
+            Some(_) => "\"settled\"",
+        };
+        (scr, self.gs.round, self.gs.current, is_ai, phase, battle, self.selected)
+    }
+
+    fn draw_focus_and_emit_telemetry(&mut self, buttons_match_state: bool) {
         let fid = self.focused_control_id();
         let mut found_rect: Option<(String, Rect)> = None;
         if let Some(ref want) = fid {
-            if let Some((_, r)) = self.ui.buttons.iter().find(|(id, _)| id == want) {
+            if let Some((_, r, _)) = self.ui.buttons.iter().find(|(id, _, _)| id == want) {
                 found_rect = Some((want.clone(), *r));
                 // Islands already draw their focus ring in `draw_map`; draw button focus rings here.
                 if !want.starts_with("island_") {
@@ -2195,13 +2338,24 @@ impl App {
                 }
             }
 
-            let mut ui_json = String::from("{\"ev\":\"ui\",\"buttons\":[");
-            for (i, (id, r)) in self.ui.buttons.iter().enumerate() {
+            if !buttons_match_state {
+                // Force the next frame (which draws the post-transition widgets) to emit fresh UI telemetry.
+                self.last_ui_sig.clear();
+                return;
+            }
+
+            let (scr, round, cur, is_ai, phase, battle_state, sel) = self.ui_state_key();
+            let turn = if is_ai { "ai" } else { "human" };
+            let sel_state = sel.map(|s| s.to_string()).unwrap_or_else(|| "null".into());
+            let mut ui_json = format!(
+                "{{\"ev\":\"ui\",\"screen\":\"{scr}\",\"round\":{round},\"current\":{cur},\"turn\":\"{turn}\",\"phase\":\"{phase}\",\"battle\":{battle_state},\"selected\":{sel_state},\"buttons\":["
+            );
+            for (i, (id, r, enabled)) in self.ui.buttons.iter().enumerate() {
                 if i > 0 {
                     ui_json.push(',');
                 }
                 ui_json.push_str(&format!(
-                    "{{\"id\":\"{id}\",\"x\":{},\"y\":{},\"w\":{},\"h\":{}}}",
+                    "{{\"id\":\"{id}\",\"x\":{},\"y\":{},\"w\":{},\"h\":{},\"enabled\":{enabled}}}",
                     r.x.round() as i32,
                     r.y.round() as i32,
                     r.w.round() as i32,
@@ -2267,7 +2421,9 @@ impl App {
                     if self.gs.current != 0 || self.autoplay {
                         btns.push(("skip_ai".into(), "Skip AI turn".into(), ACT_SKIP_AI, 0, None));
                     } else if let Some(b) = &self.battle {
-                        if !b.res.conquered && self.gs.islands[b.res.from].units >= 2 && b.roll_t <= 0.0 {
+                        if b.roll_t > 0.0 {
+                            btns.push(("battle_stop".into(), "Skip dice roll".into(), ACT_BATTLE_STOP, 0, None));
+                        } else if !b.res.conquered && self.gs.islands[b.res.from].units >= 2 {
                             btns.push((
                                 "attack_again".into(),
                                 "Attack Again".into(),
@@ -2408,10 +2564,12 @@ impl App {
         self.process_a11y_actions();
         self.update_pointer();
         self.handle_keyboard();
+        self.poll_map_tap();
         self.update_ai(dt);
 
         clear_background(self.ui.theme.sea_deep);
 
+        let pre_draw_key = self.ui_state_key();
         match self.screen {
             Screen::Title => self.draw_title(),
             Screen::Game => self.draw_game(),
@@ -2421,7 +2579,8 @@ impl App {
         if self.ui.p.released {
             self.press_at = None;
         }
-        self.draw_focus_and_emit_telemetry();
+        let buttons_match_state = self.ui_state_key() == pre_draw_key;
+        self.draw_focus_and_emit_telemetry(buttons_match_state);
         self.sync_a11y_dom();
     }
 }

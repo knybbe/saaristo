@@ -329,20 +329,27 @@ pub fn draw_map(ui: &mut Ui, layout: &Layout, st: &MapDrawState) {
         }
     }
 
-    // 5. Floating "+N Good" production popups.
+    // 5. Floating "+N Good" production popups — kept near the upper-left island shoulder
+    //    so they never overlap the name plate of the row above on short landscape viewports.
     for pop in st.popups {
         let c = layout.island_pos(pop.island);
         let r = layout.island_visual_radius(pop.island);
         let prog = (1.0 - pop.t / 1.7).clamp(0.0, 1.0);
         let alpha = (1.0 - prog * prog).clamp(0.0, 1.0);
-        let py = c.y - r - 14.0 - prog * 22.0;
+        let py = if compact {
+            c.y - r * 0.65 - prog * 9.0
+        } else {
+            c.y - r - 8.0 - prog * 14.0
+        };
+        let px = (c.x - r * 0.28).clamp(mr.x + 36.0, mr.right() - 36.0);
         let label = format!("+{} {}", pop.amount, pop.good.name());
-        let lw = ui.text_size(&label, 14.0).x + 12.0;
-        let lh = 20.0;
-        let bg = Color::new(theme.panel.r, theme.panel.g, theme.panel.b, 0.92 * alpha);
-        draw_rectangle(c.x - lw * 0.5, py - lh * 0.5, lw, lh, bg);
+        let pop_sz = if compact { 12.0 } else { 14.0 };
+        let lw = ui.text_size(&label, pop_sz).x + 10.0;
+        let lh = if compact { 17.0 } else { 20.0 };
+        let bg = Color::new(theme.panel.r, theme.panel.g, theme.panel.b, 0.94 * alpha);
+        draw_rectangle(px - lw * 0.5, py - lh * 0.5, lw, lh, bg);
         draw_rectangle_lines(
-            c.x - lw * 0.5,
+            px - lw * 0.5,
             py - lh * 0.5,
             lw,
             lh,
@@ -351,9 +358,9 @@ pub fn draw_map(ui: &mut Ui, layout: &Layout, st: &MapDrawState) {
         );
         ui.text(
             &label,
-            c.x,
+            px,
             py,
-            14.0,
+            pop_sz,
             Color::new(theme.ink.r, theme.ink.g, theme.ink.b, alpha),
             Align::Center,
         );
