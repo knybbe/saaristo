@@ -46,7 +46,17 @@ impl TerrainGeom {
             .collect();
 
         // Seed 56 deep-water wave positions well clear of islands and ferry lanes.
-        let mut rng = Rng::new((map.id.seed() as u64) ^ 0x77A7_E500 ^ (map.len() as u64 * 97));
+        let map_salt: u64 = match map.id {
+            MapId::Porvoo => 5,
+            MapId::Pettu => 6,
+            _ => 0,
+        };
+        let mut rng = Rng::new(
+            (map.id.seed() as u64)
+                ^ 0x77A7_E500
+                ^ (map.len() as u64 * 97)
+                ^ map_salt.wrapping_mul(0x9E37_79B9),
+        );
         let mut waves = Vec::with_capacity(56);
         let approx_r = 0.26 / (map.len() as f32).sqrt();
         for _ in 0..700 {
@@ -117,12 +127,11 @@ pub struct TerrainCache {
 
 impl TerrainCache {
     #[allow(clippy::too_many_arguments)]
-    pub fn draw(
+    pub fn prepare(
         &mut self,
         geom: &TerrainGeom,
         map: &MapDef,
         layout: &Layout,
-        view: MapView,
         dpi: f32,
         theme: &Theme,
         zoom_bucket: u8,
@@ -154,7 +163,13 @@ impl TerrainCache {
         if self.key != Some(want) || self.rt.is_none() {
             self.rebuild(want, geom, map, layout, theme);
         }
+    }
 
+    pub fn blit(&self, layout: &Layout, view: MapView) {
+        let mr = layout.map_rect;
+        if mr.w < 16.0 || mr.h < 16.0 {
+            return;
+        }
         if let Some(rt) = &self.rt {
             let mc = mr.center();
             let dst_pos = mc + (vec2(mr.x, mr.y) - mc) * view.zoom + view.pan;
@@ -187,6 +202,7 @@ impl TerrainCache {
         let mr = layout.map_rect;
         unsafe {
             get_internal_gl().flush();
+            get_internal_gl().quad_gl.scissor(None);
         }
         // Negate `from_display_rect`'s `zoom.y` (`+2 / mr.h`) so world top (`mr.y`, North)
         // maps to FBO UV v=0 and blits right-side-up with `flip_y: false`.
@@ -267,7 +283,12 @@ fn render_static_terrain(geom: &TerrainGeom, map: &MapDef, layout: &Layout, them
         draw_rectangle(mr.x, mr.y + i as f32 * bh, mr.w, bh + 1.0, col);
     }
 
-    let mut blob_rng = Rng::new((map.id.seed() as u64) ^ 0x5EA0_B10B);
+    let map_salt: u64 = match map.id {
+        MapId::Porvoo => 5,
+        MapId::Pettu => 6,
+        _ => 0,
+    };
+    let mut blob_rng = Rng::new((map.id.seed() as u64) ^ 0x5EA0_B10B ^ map_salt.wrapping_mul(0x85EB_CA6B));
     let blob_col = with_alpha(theme.sea_mid, 0.06);
     for _ in 0..5 {
         let bx = mr.x + ((blob_rng.next_u64() % 1000) as f32 / 1000.0) * mr.w;

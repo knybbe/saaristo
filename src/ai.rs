@@ -607,6 +607,8 @@ mod tests {
             MapId::Aland,
             MapId::HelsinkiPorvoo,
             MapId::Kvarken,
+            MapId::Porvoo,
+            MapId::Pettu,
             MapId::Random(7),
         ];
         for diff in AiDifficulty::ALL {
@@ -661,6 +663,8 @@ mod tests {
             MapId::Aland,
             MapId::HelsinkiPorvoo,
             MapId::Kvarken,
+            MapId::Porvoo,
+            MapId::Pettu,
             MapId::Random(7),
         ];
         for diff in AiDifficulty::ALL {

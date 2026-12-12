@@ -1,4 +1,4 @@
-// Saaristo v0.2.0 end-to-end Playwright suite.
+// Saaristo v0.2.1 end-to-end Playwright suite.
 //
 //   node run.mjs [all|a11y|session|setup|resume|readability|qa|shots]
 //   BASE_URL=https://knybbe.github.io/saaristo node run.mjs
@@ -16,7 +16,7 @@ import { fileURLToPath } from 'node:url';
 const HERE = dirname(fileURLToPath(import.meta.url));
 const SITE_DIR = resolve(HERE, '../../site');
 const SHOTS = join(HERE, 'shots');
-const REVIEW_SHOTS = resolve(HERE, '../../shots-020-agy');
+const REVIEW_SHOTS = resolve(HERE, '../../shots-021-agy');
 mkdirSync(SHOTS, { recursive: true });
 mkdirSync(REVIEW_SHOTS, { recursive: true });
 
@@ -205,6 +205,21 @@ class Game {
         await new Promise(r => requestAnimationFrame(r));
       }
     }, n);
+    this.assertClean();
+  }
+
+  async waitAnimWindow(minMs = 400, minFrames = 6) {
+    await this.page.evaluate(
+      async ([ms, frames]) => {
+        const t0 = performance.now();
+        let count = 0;
+        while (count < frames || performance.now() - t0 < ms) {
+          await new Promise(r => requestAnimationFrame(r));
+          count++;
+        }
+      },
+      [minMs, minFrames],
+    );
     this.assertClean();
   }
 
@@ -812,10 +827,29 @@ async function setupSuite(browser, base) {
 
   // E-S5: Version badge & telemetry version
   const badgeText = await page.evaluate(() => document.querySelector('#load .badge, .badge')?.textContent || '');
-  if (!badgeText.includes('v0.2.0') || game.ui?.version !== '0.2.0') {
+  if (!badgeText.includes('v0.2.1') || game.ui?.version !== '0.2.1') {
     throw new Error(`E-S5 version mismatch: badge="${badgeText}", ui.version="${game.ui?.version}"`);
   }
   console.log(`  E-S5 ok: badge="${badgeText.trim()}", ui.version=${game.ui.version}`);
+
+  // Verify Helsinki rename & Porvoo/Pettu a11y labels + 7-map setup button geometry
+  const mapA11y = await page.evaluate(() =>
+    Object.fromEntries(
+      [...document.querySelectorAll('#a11y-controls button')]
+        .filter(b => (b.dataset.id || '').startsWith('map_'))
+        .map(b => [b.dataset.id, b.textContent.trim()]),
+    ),
+  );
+  if (
+    mapA11y.map_helsinki !== 'Helsinki (14 islands)' ||
+    mapA11y.map_porvoo !== 'Porvoo (16 islands)' ||
+    mapA11y.map_pettu !== 'Pettu (16 islands)'
+  ) {
+    throw new Error(`Setup map a11y labels mismatch: ${JSON.stringify(mapA11y)}`);
+  }
+  if ((game.ui?.btn_labels?.map_helsinki || '').includes('Porvoo')) {
+    throw new Error(`Helsinki setup chip still mentions Porvoo: ${game.ui?.btn_labels?.map_helsinki}`);
+  }
 
   // E-S1: Difficulty toggles + reload persistence
   const diffs = [
@@ -861,9 +895,36 @@ async function setupSuite(browser, base) {
     ['map_aland', 'aland', 18, 13],
     ['map_helsinki', 'helsinki', 14, 10],
     ['map_kvarken', 'kvarken', 20, 14],
+    ['map_porvoo', 'porvoo', 16, 12],
+    ['map_pettu', 'pettu', 16, 12],
     ['map_random', 'random', null, null],
   ];
   const fixedTitleShots = [];
+
+  // Assert all 7 map chips fit without overlapping or clipping on both 412x915 and 360x780
+  for (const checkVp of [VIEWPORTS[1], VIEWPORTS[0]]) {
+    await page.setViewportSize({ width: checkVp.width, height: checkVp.height });
+    await game.frames(3);
+    const mapBtns = maps.map(([id]) => game.ui?.buttons?.find(b => b.id === id));
+    if (mapBtns.some(b => !b)) {
+      throw new Error(`Missing map chip button on ${checkVp.name}: ${JSON.stringify(game.ui?.buttons)}`);
+    }
+    for (const b of mapBtns) {
+      if (b.w < 44 || b.h < 44) {
+        throw new Error(`Map chip ${b.id} smaller than 44px on ${checkVp.name}: ${b.w}x${b.h}`);
+      }
+      if (!rectInside(b, { x: 0, y: 0, w: checkVp.width, h: checkVp.height }, 0)) {
+        throw new Error(`Map chip ${b.id} clipped outside ${checkVp.name}: ${JSON.stringify(b)}`);
+      }
+    }
+    for (let i = 0; i < mapBtns.length; i++) {
+      for (let j = i + 1; j < mapBtns.length; j++) {
+        if (rectsIntersect(mapBtns[i], mapBtns[j])) {
+          throw new Error(`Map chips ${mapBtns[i].id} and ${mapBtns[j].id} overlap on ${checkVp.name}`);
+        }
+      }
+    }
+  }
 
   for (const [id, key, wantN, wantDom] of maps) {
     const m = game.mark();
@@ -886,6 +947,13 @@ async function setupSuite(browser, base) {
     if (game.state?.map !== key) {
       throw new Error(`E-S2 map ${key} did not persist across reload: ${JSON.stringify(game.state)}`);
     }
+    const mapPressedAfter = await page.evaluate(
+      bid => document.querySelector(`#a11y-controls button[data-id="${bid}"]`)?.getAttribute('aria-pressed'),
+      id,
+    );
+    if (mapPressedAfter !== 'true') {
+      throw new Error(`E-S2 ${id} not aria-pressed after reload: ${mapPressedAfter}`);
+    }
 
     // Start -> verify snapshot island count & domination target
     const ms = game.mark();
@@ -906,7 +974,7 @@ async function setupSuite(browser, base) {
     await page.goto(`${base}/?debug=1&reduced_motion=1`);
     await game.waitReady();
   }
-  console.log('  E-S2 ok: all 5 maps persist and start with valid island/domination counts');
+  console.log('  E-S2 ok: all 7 maps persist and start with valid island/domination counts');
 
   // E-S4: Pairwise fixed-map title screenshots differ by > 5%
   for (let i = 0; i < fixedTitleShots.length; i++) {
@@ -1092,11 +1160,13 @@ async function resumeSuite(browser, base) {
 // ------------------------------------------------------------------ readability & rendering perf (E-T2..E-T4, E-V1..E-V2)
 
 async function readabilitySuite(browser, base) {
-  // E-T2 & E-T3: Late-game label/badge non-overlap on Kvarken (20) and Random seed 8 (22) at 360x780 & 412x915 (light & dark)
+  // E-T2 & E-T3: Late-game label/badge non-overlap on Kvarken (20), Porvoo (16), Pettu (16) and Random seed 8 (22) at 360x780 & 412x915 (light & dark)
   for (const vp of [VIEWPORTS[1], VIEWPORTS[0]]) {
     for (const scheme of ['light', 'dark']) {
       for (const [tag, query, wantN] of [
         ['kvarken-20', 'map=kvarken&seed=11&ais=3&ff=8&reduced_motion=1', 20],
+        ['porvoo-16', 'map=porvoo&seed=11&ais=3&ff=8&reduced_motion=1', 16],
+        ['pettu-16', 'map=pettu&seed=11&ais=3&ff=8&reduced_motion=1', 16],
         ['random-22', 'map=random&mapseed=8&seed=11&ais=3&ff=8&reduced_motion=1', 22],
       ]) {
         const label = `read-${vp.name}-${scheme}-${tag}`;
@@ -1120,7 +1190,7 @@ async function readabilitySuite(browser, base) {
       }
     }
   }
-  console.log('  E-T2 & E-T3 ok: zero label/badge overlaps on 20-island Kvarken & 22-island Random at 360x780 and 412x915');
+  console.log('  E-T2 & E-T3 ok: zero label/badge overlaps on Kvarken, Porvoo, Pettu & 22-island Random at 360x780 and 412x915');
 
   // E-T4: Battle dock at 360x780: min_text_px >= 14 and dice rect height >= 44
   {
@@ -1191,41 +1261,50 @@ async function readabilitySuite(browser, base) {
     await context.close();
   }
 
-  // E-V2: Waves animate with motion on (0.1%..8% pixels) and stay static with reduced_motion=1 (<= 0.05%)
-  for (const reduced of [false, true]) {
+  // E-V2: Renderer-independent wave animation check over a time-based interval:
+  // reduced_motion=1 stays static (<= 0.05%), while normal motion animates (> 0.1%, < 35%, and > reduced_motion diff).
+  {
     const vp = VIEWPORTS[0];
-    const { context, page, game } = await newGame(browser, vp, 'dark', `waves-${reduced ? 'static' : 'anim'}`);
-    await page.goto(`${base}/?debug=1&seed=101${reduced ? '&reduced_motion=1' : ''}`);
-    await game.waitReady();
-    let m = game.mark();
-    await tapButton(game, vp, 'start');
-    await game.next(e => e.ev === 'snapshot' && e.phase === 'Produce', 'Produce', 5000, m);
-    // Move to Trade so floating Produce popups are cleared, and let the 150ms map-rect ease settle before s1
-    m = game.mark();
-    await tapButton(game, vp, 'next_phase');
-    const snap = await game.next(e => e.ev === 'snapshot' && e.phase === 'Trade', 'Trade', 5000, m);
-    await game.frames(18);
+    let staticRatio = 0;
+    for (const reduced of [true, false]) {
+      const { context, page, game } = await newGame(browser, vp, 'dark', `waves-${reduced ? 'static' : 'anim'}`);
+      await page.goto(`${base}/?debug=1&seed=101${reduced ? '&reduced_motion=1' : ''}`);
+      await game.waitReady();
+      let m = game.mark();
+      await tapButton(game, vp, 'start');
+      await game.next(e => e.ev === 'snapshot' && e.phase === 'Produce', 'Produce', 5000, m);
+      // Move to Trade so floating Produce popups are cleared, and let the 150ms map-rect ease settle completely before s1
+      m = game.mark();
+      await tapButton(game, vp, 'next_phase');
+      const snap = await game.next(e => e.ev === 'snapshot' && e.phase === 'Trade', 'Trade', 5000, m);
+      await game.waitAnimWindow(260, 6);
 
-    const mr = snap.map_rect;
-    const clip = { x: mr.x, y: mr.y, width: mr.w, height: mr.h };
-    const s1 = await page.screenshot({ clip });
-    await game.frames(30);
-    const s2 = await page.screenshot({ clip });
-    const diff = await pixelDiff(page, s1, s2, 16);
+      const mr = snap.map_rect;
+      const clip = { x: mr.x, y: mr.y, width: mr.w, height: mr.h };
+      const s1 = await page.screenshot({ clip });
+      await game.waitAnimWindow(450, 8);
+      const s2 = await page.screenshot({ clip });
+      const diff = await pixelDiff(page, s1, s2, 16);
 
-    if (reduced) {
-      if (diff.ratio > 0.0005) {
-        throw new Error(`E-V2 reduced_motion waves not static: ${(diff.ratio * 100).toFixed(4)}% changed`);
+      if (reduced) {
+        staticRatio = diff.ratio;
+        if (diff.ratio > 0.0005) {
+          throw new Error(`E-V2 reduced_motion waves not static: ${(diff.ratio * 100).toFixed(4)}% changed`);
+        }
+        console.log(`  E-V2 static ok: ${(diff.ratio * 100).toFixed(4)}% changed`);
+      } else {
+        if (diff.ratio <= 0.001 || diff.ratio >= 0.35 || diff.ratio <= staticRatio + 0.001) {
+          throw new Error(
+            `E-V2 animated waves out of 0.1%..35% range (or not > static ${(staticRatio * 100).toFixed(4)}%): ${(diff.ratio * 100).toFixed(3)}%`,
+          );
+        }
+        console.log(
+          `  E-V2 animated ok: ${(diff.ratio * 100).toFixed(3)}% map pixels animated (vs ${(staticRatio * 100).toFixed(4)}% reduced-motion)`,
+        );
       }
-      console.log(`  E-V2 static ok: ${(diff.ratio * 100).toFixed(4)}% changed`);
-    } else {
-      if (diff.ratio < 0.001 || diff.ratio > 0.08) {
-        throw new Error(`E-V2 animated waves out of 0.1%..8% range: ${(diff.ratio * 100).toFixed(3)}%`);
-      }
-      console.log(`  E-V2 animated ok: ${(diff.ratio * 100).toFixed(3)}% map pixels animated`);
+      game.assertClean();
+      await context.close();
     }
-    game.assertClean();
-    await context.close();
   }
 
   console.log('readability suite PASSED');
@@ -1661,13 +1740,12 @@ async function shotsSuite(browser, base) {
     }
   }
 
-  // Maps strip (15 shots): 412x915 light & dark + 1440x900 dark
-  const stripCombos = [
-    [VIEWPORTS[0], 'light'],
-    [VIEWPORTS[0], 'dark'],
-    [VIEWPORTS[4], 'dark'],
-  ];
-  const mapKeys = ['turku', 'aland', 'helsinki', 'kvarken', 'random'];
+  // Maps strip across all 5 viewports in light & dark (70 shots): turku, aland, helsinki, kvarken, porvoo, pettu, random
+  const stripCombos = VIEWPORTS.flatMap(vp => [
+    [vp, 'light'],
+    [vp, 'dark'],
+  ]);
+  const mapKeys = ['turku', 'aland', 'helsinki', 'kvarken', 'porvoo', 'pettu', 'random'];
 
   checkCtx = await browser.newContext({ viewport: { width: 412, height: 915 } });
   checkPage = await checkCtx.newPage();
@@ -1683,6 +1761,7 @@ async function shotsSuite(browser, base) {
       await tapButton(game, vp, 'start');
       const snap = await game.next(e => e.ev === 'snapshot' && e.phase === 'Produce', 'Produce', 5000, m);
       await game.waitForUi(u => u.phase === 'Produce', 'Produce UI');
+      assertSnapshotLabelsClean(snap, snap.islands.length, label);
       const outPath = join(SHOTS, `${label}.png`);
       const buf = await captureVerifiedShot(game, outPath, shotBuffers, label);
       stripBufs.push({ mk, buf });
@@ -1725,7 +1804,7 @@ async function shotsSuite(browser, base) {
       await context.close();
     }
 
-    // S3: Pairwise > 5% difference across all 5 maps in the strip
+    // S3: Pairwise > 5% difference across all 7 maps in the strip
     for (let i = 0; i < stripBufs.length; i++) {
       for (let j = i + 1; j < stripBufs.length; j++) {
         const d = await pixelDiff(checkPage, stripBufs[i].buf, stripBufs[j].buf, 16);
@@ -1736,10 +1815,10 @@ async function shotsSuite(browser, base) {
         }
       }
     }
-    console.log(`  maps strip ok: ${vp.name}-${scheme} (5 maps, S3 & S5 verified)`);
+    console.log(`  maps strip ok: ${vp.name}-${scheme} (7 maps, S3, S5 & label non-overlap verified)`);
   }
 
-  // S2 & S6: Light vs dark > 20% pixel difference for all 13 screens x 5 viewports, and all 145 files exist
+  // S2 & S6: Light vs dark > 20% pixel difference for all 13 screens x 5 viewports, and all 200 files exist
   for (const vp of VIEWPORTS) {
     for (const scr of screenNames) {
       const lp = join(SHOTS, `${vp.name}-light-${scr}.png`);
@@ -1759,27 +1838,19 @@ async function shotsSuite(browser, base) {
       if (!existsSync(p)) throw new Error(`S6 missing map strip file: ${p}`);
     }
   }
-  if (shotBuffers.size !== 145) {
-    throw new Error(`S6 expected 145 total screenshots, captured ${shotBuffers.size}`);
+  const expectedTotalShots = screenNames.length * VIEWPORTS.length * 2 + stripCombos.length * mapKeys.length;
+  if (shotBuffers.size !== expectedTotalShots) {
+    throw new Error(`S6 expected ${expectedTotalShots} total screenshots, captured ${shotBuffers.size}`);
   }
 
-  // Copy 412x915 light+dark and 1440x900 light+dark screenshots + maps strip to ~/saaristo/shots-020-agy/
+  // Copy all verified screenshots to ~/saaristo/shots-021-agy/
   for (const [fullPath] of shotBuffers) {
     const baseName = fullPath.split('/').pop();
-    if (
-      baseName.startsWith('phone-412x915-') ||
-      baseName.startsWith('desktop-1440x900-') ||
-      baseName.startsWith('maps-') ||
-      baseName.startsWith('phone-360x780-') ||
-      baseName.startsWith('phone-land-844x390-') ||
-      baseName.startsWith('tablet-820x1180-')
-    ) {
-      copyFileSync(fullPath, join(REVIEW_SHOTS, baseName));
-    }
+    copyFileSync(fullPath, join(REVIEW_SHOTS, baseName));
   }
 
   await checkCtx.close();
-  console.log('shots suite PASSED (145 screenshots verified: S1..S6 + E-T1)');
+  console.log(`shots suite PASSED (${expectedTotalShots} screenshots verified: S1..S6 + E-T1)`);
 }
 
 // ------------------------------------------------------------------ main

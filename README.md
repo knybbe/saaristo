@@ -1,10 +1,10 @@
 # Saaristo
 
-A turn-based strategy browser game (`v0.2.0`, Preview) — **Risk meets M.U.L.E. in the Finnish archipelago**.
+A turn-based strategy browser game (`v0.2.1`, Preview) — **Risk meets M.U.L.E. in the Finnish archipelago**.
 
 Play: https://knybbe.github.io/saaristo/
 
-Command 14–22 islands across 5 areas — from bare outer skerries like Utö, Signilskär, Harmaja, and Holmögadd to fortified pine and tar strongholds like Korpo, Fasta Åland, Laajasalo, and Replot — against 1 to 3 AI rivals across 4 difficulty levels.
+Command 12–22 islands across 7 areas — from bare outer skerries like Utö, Signilskär, Harmaja, Söderskär, and Holmögadd to fortified pine and tar strongholds like Korpo, Fasta Åland, Laajasalo, Emäsalo, Pettu, and Replot — against 1 to 3 AI rivals across 4 difficulty levels.
 
 ## Areas
 
@@ -12,8 +12,10 @@ Command 14–22 islands across 5 areas — from bare outer skerries like Utö, S
 | --- | --- | --- | --- |
 | **Turku archipelago** (`turku`) | 16 | 12 | Classic balanced archipelago with 3 Large strongholds (Korpo, Pargas, Kimito) |
 | **Åland** (`aland`) | 18 | 13 | Central Large hub (Fasta Åland) ringed by outer skerries and eastern ferry chains |
-| **Helsinki–Porvoo** (`helsinki`) | 14 | 10 | Compact, fast coastal strip for aggressive early clashes |
+| **Helsinki** (`helsinki`) | 14 | 10 | Compact, fast coastal strip from Harmaja and Suomenlinna to Kulosaari, Lauttasaari, and Melkki |
 | **Kvarken** (`kvarken`) | 20 | 14 | Skerry-heavy strait (7 skerries) anchored by Replot |
+| **Porvoo** (`porvoo`) | 16 | 12 | Heavy-island coastal archipelago with 5 Large strongholds (Emäsalo, Kråkö, Sarvisalo, Suur- and Vähä-Pellinki) |
+| **Pettu** (`pettu`) | 16 | 12 | Salo/Särkisalo ferry chain around Large central Pettu, Ulkoluoto, Siksalo, and outer skerries |
 | **Random** (`random`) | 12–22 | ⌈0.7·n⌉ | Seeded planar archipelago generator (`New layout` reseeds) |
 
 ## How a Match Plays
@@ -84,9 +86,9 @@ cargo run --release
 ## Tests
 
 ```sh
-cargo test                    # 45 unit tests: maps, sizes, defence Monte-Carlo, AI balance, v2 saves, WCAG contrast, label layout
+cargo test                    # 46 unit tests: 6 fixed maps + random, sizes, defence Monte-Carlo, AI balance, v2 saves, WCAG contrast, label layout
 cd tests/e2e && npm ci
-node run.mjs                  # auto-serves site/, runs a11y + session + setup + resume + readability + qa + 145-shot matrix
+node run.mjs                  # auto-serves site/, runs a11y + session + setup + resume + readability + qa + 200-shot matrix
 ```
 
 Override `BASE_URL` to verify a deployed build:
@@ -97,7 +99,7 @@ cd tests/e2e && BASE_URL=https://knybbe.github.io/saaristo node run.mjs
 
 ### Debug Hooks (`?debug=1`)
 
-When `?debug=1` is present in the URL, machine-readable `SAARISTO {...}` telemetry lines are logged (`state`, `snapshot`, `battle`, `ai_turn_start`, `ai_turn_end`, `save`, `resume`, `save_discarded`, `ff_done`, `ui`, `focus`). Debug query parameters (`?map=turku|aland|helsinki|kvarken|random`, `?mapseed=N`, `?difficulty=easy|normal|hard|expert`, `?seed=N`, `?ais=1..3`, `?rounds=N`, `?ff=N`, `?save=1`, `?reduced_motion=1`, `?autoplay=1`, `?fast_ai=1`, `?passive_human=1`) and `window.__saaristo_debug` (`setAutoplay`, `setFastAi`, `setPassiveHuman`, `setSeed`, `fastForward`, `setMap`, `clearSave`, `freezeWaves`) are enabled for automated verification.
+When `?debug=1` is present in the URL, machine-readable `SAARISTO {...}` telemetry lines are logged (`state`, `snapshot`, `battle`, `ai_turn_start`, `ai_turn_end`, `save`, `resume`, `save_discarded`, `ff_done`, `ui`, `focus`). Debug query parameters (`?map=turku|aland|helsinki|kvarken|porvoo|pettu|random`, `?mapseed=N`, `?difficulty=easy|normal|hard|expert`, `?seed=N`, `?ais=1..3`, `?rounds=N`, `?ff=N`, `?save=1`, `?reduced_motion=1`, `?autoplay=1`, `?fast_ai=1`, `?passive_human=1`) and `window.__saaristo_debug` (`setAutoplay`, `setFastAi`, `setPassiveHuman`, `setSeed`, `fastForward`, `setMap`, `clearSave`, `freezeWaves`) are enabled for automated verification.
 
 ## Tech
 

@@ -2154,6 +2154,8 @@ mod tests {
             MapId::Aland,
             MapId::HelsinkiPorvoo,
             MapId::Kvarken,
+            MapId::Porvoo,
+            MapId::Pettu,
             MapId::Random(4821),
         ] {
             let (mut gs, _) = GameState::new(&MatchConfig {
@@ -2229,5 +2231,8 @@ mod tests {
         assert_eq!(partial.ais, 2);
         assert_eq!(partial.diff, AiDifficulty::Hard);
         assert_eq!(partial.map, MapId::Kvarken);
+        assert_eq!(Settings::parse("map=porvoo").map, MapId::Porvoo);
+        assert_eq!(Settings::parse("map=pettu").map, MapId::Pettu);
+        assert_eq!(Settings::parse("map=helsinki").map, MapId::HelsinkiPorvoo);
     }
 }

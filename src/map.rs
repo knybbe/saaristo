@@ -178,6 +178,8 @@ pub enum MapId {
     Aland,
     HelsinkiPorvoo,
     Kvarken,
+    Porvoo,
+    Pettu,
     Random(u32),
 }
 
@@ -188,6 +190,8 @@ impl MapId {
             MapId::Aland => "aland",
             MapId::HelsinkiPorvoo => "helsinki",
             MapId::Kvarken => "kvarken",
+            MapId::Porvoo => "porvoo",
+            MapId::Pettu => "pettu",
             MapId::Random(_) => "random",
         }
     }
@@ -196,8 +200,10 @@ impl MapId {
         match self {
             MapId::Turku => "Turku archipelago",
             MapId::Aland => "Åland",
-            MapId::HelsinkiPorvoo => "Helsinki–Porvoo",
+            MapId::HelsinkiPorvoo => "Helsinki",
             MapId::Kvarken => "Kvarken",
+            MapId::Porvoo => "Porvoo",
+            MapId::Pettu => "Pettu",
             MapId::Random(_) => "Random",
         }
     }
@@ -211,6 +217,10 @@ impl MapId {
             Some(MapId::HelsinkiPorvoo)
         } else if key.eq_ignore_ascii_case("kvarken") {
             Some(MapId::Kvarken)
+        } else if key.eq_ignore_ascii_case("porvoo") {
+            Some(MapId::Porvoo)
+        } else if key.eq_ignore_ascii_case("pettu") {
+            Some(MapId::Pettu)
         } else if key.eq_ignore_ascii_case("random") {
             Some(MapId::Random(random_seed))
         } else {

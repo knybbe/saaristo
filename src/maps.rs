@@ -1,4 +1,4 @@
-//! Map catalogue: 4 hand-crafted Finnish archipelago areas plus a deterministic random generator.
+//! Map catalogue: 6 hand-crafted Finnish archipelago areas plus a deterministic random generator.
 
 use std::collections::VecDeque;
 
@@ -13,6 +13,8 @@ pub fn build_map(id: MapId) -> MapDef {
         MapId::Aland => build_aland(),
         MapId::HelsinkiPorvoo => build_helsinki(),
         MapId::Kvarken => build_kvarken(),
+        MapId::Porvoo => build_porvoo(),
+        MapId::Pettu => build_pettu(),
         MapId::Random(seed) => random_map(seed),
     }
 }
@@ -29,6 +31,24 @@ fn short_for(name: &str) -> String {
         "Santahamina" => "Santa",
         "Kaunissaari" => "Kaunis",
         "Pirttisaari" => "Pirtti",
+        "Katajaluoto" => "Katajal.",
+        "Vartiosaari" => "Vartio",
+        "Lauttasaari" => "Lautta",
+        "Kuivasaari" => "Kuiva",
+        "Vähä-Pellinki" => "Vähä-P.",
+        "Suur-Pellinki" => "Suur-P.",
+        "Tunnholmen" => "Tunnholm",
+        "Björnholmen" => "Björnh.",
+        "Bockholmen" => "Bockholm",
+        "Baggholmen" => "Baggholm",
+        "Grytholmen" => "Grytholm",
+        "Björnholma" => "Björnh.",
+        "Lammholmen" => "Lammholm",
+        "Kråkholmen" => "Kråkholm",
+        "Svartholmen" => "Svarth.",
+        "Tallholmen" => "Tallholm",
+        "Norrholmen" => "Norrholm",
+        "Storholmen" => "Storholm",
         "Valsörarna" => "Valsör",
         "Signilskär" => "Signil",
         "Lumparland" => "Lumpar",
@@ -146,12 +166,12 @@ fn build_helsinki() -> MapDef {
             ("Isosaari", 0.42, 0.88, Small, Tar),
             ("Villinki", 0.50, 0.30, Small, Fish),
             ("Kaunissaari", 0.58, 0.64, Medium, Fish),
-            ("Granö", 0.64, 0.14, Medium, Timber),
-            ("Söderskär", 0.68, 0.88, Skerry, Tar),
-            ("Pirttisaari", 0.76, 0.46, Small, Timber),
-            ("Pellinki", 0.88, 0.22, Large, Fish),
-            ("Emäsalo", 0.90, 0.62, Medium, Tar),
-            ("Rönnskär", 0.92, 0.88, Skerry, Fish),
+            ("Kulosaari", 0.64, 0.14, Medium, Timber),
+            ("Katajaluoto", 0.68, 0.88, Skerry, Tar),
+            ("Vartiosaari", 0.76, 0.46, Small, Timber),
+            ("Lauttasaari", 0.88, 0.22, Large, Fish),
+            ("Melkki", 0.90, 0.62, Medium, Tar),
+            ("Kuivasaari", 0.92, 0.88, Skerry, Fish),
         ],
     );
     let lanes = vec![
@@ -202,6 +222,73 @@ fn build_kvarken() -> MapDef {
     ];
     let starts = [(1, 4), (19, 14), (16, 18), (8, 11)];
     MapDef::new(MapId::Kvarken, islands, lanes, starts)
+}
+
+fn build_porvoo() -> MapDef {
+    use Good::*;
+    use IslandSize::*;
+    let islands = make_fixed_islands(
+        5,
+        &[
+            ("Emäsalo", 0.10, 0.20, Large, Timber),
+            ("Kråkö", 0.30, 0.08, Large, Tar),
+            ("Sarvisalo", 0.78, 0.10, Large, Timber),
+            ("Onas", 0.08, 0.52, Medium, Fish),
+            ("Vessöö", 0.40, 0.26, Medium, Tar),
+            ("Tirmo", 0.64, 0.30, Small, Fish),
+            ("Vähä-Pellinki", 0.86, 0.40, Large, Tar),
+            ("Suur-Pellinki", 0.50, 0.52, Large, Timber),
+            ("Tunnholmen", 0.22, 0.72, Small, Fish),
+            ("Söderskär", 0.40, 0.88, Skerry, Tar),
+            ("Lökön", 0.72, 0.58, Medium, Timber),
+            ("Granön", 0.90, 0.26, Medium, Fish),
+            ("Björnholmen", 0.64, 0.66, Skerry, Fish),
+            ("Bockholmen", 0.86, 0.80, Skerry, Tar),
+            ("Baggholmen", 0.62, 0.86, Skerry, Timber),
+            ("Kivisaari", 0.30, 0.46, Small, Tar),
+        ],
+    );
+    let lanes = vec![
+        (0, 1), (0, 3), (0, 4), (0, 15), (1, 4), (2, 5), (2, 11), (3, 8),
+        (4, 7), (4, 15), (5, 6), (5, 7), (5, 11), (6, 10), (6, 11), (6, 13),
+        (7, 10), (7, 12), (7, 15), (8, 9), (9, 12), (9, 14), (10, 12), (10, 13),
+        (12, 13), (12, 14), (13, 14),
+    ];
+    let starts = [(3, 8), (4, 15), (10, 12), (11, 5)];
+    MapDef::new(MapId::Porvoo, islands, lanes, starts)
+}
+
+fn build_pettu() -> MapDef {
+    use Good::*;
+    use IslandSize::*;
+    let islands = make_fixed_islands(
+        6,
+        &[
+            ("Pettu", 0.62, 0.50, Large, Timber),
+            ("Ulkoluoto", 0.50, 0.22, Medium, Tar),
+            ("Siksalo", 0.36, 0.46, Medium, Fish),
+            ("Ramsö", 0.10, 0.30, Medium, Timber),
+            ("Grytholmen", 0.22, 0.36, Small, Tar),
+            ("Träskö", 0.12, 0.10, Small, Fish),
+            ("Niksaari", 0.30, 0.06, Small, Timber),
+            ("Björnholma", 0.54, 0.08, Small, Fish),
+            ("Vähämaa", 0.40, 0.16, Skerry, Tar),
+            ("Storön", 0.90, 0.88, Medium, Fish),
+            ("Lammholmen", 0.78, 0.80, Skerry, Tar),
+            ("Kråkholmen", 0.80, 0.62, Skerry, Timber),
+            ("Svartholmen", 0.46, 0.64, Small, Fish),
+            ("Tallholmen", 0.68, 0.88, Small, Tar),
+            ("Norrholmen", 0.46, 0.80, Skerry, Timber),
+            ("Storholmen", 0.40, 0.28, Skerry, Fish),
+        ],
+    );
+    let lanes = vec![
+        (0, 11), (0, 12), (1, 7), (1, 8), (1, 15), (2, 4), (2, 12), (2, 15),
+        (3, 4), (3, 5), (4, 15), (5, 6), (6, 8), (7, 8), (8, 15), (9, 10),
+        (9, 13), (10, 11), (10, 13), (12, 14), (13, 14),
+    ];
+    let starts = [(1, 8), (2, 12), (3, 5), (9, 10)];
+    MapDef::new(MapId::Pettu, islands, lanes, starts)
 }
 
 const RANDOM_NAMES: [&str; 40] = [
@@ -610,12 +697,26 @@ mod tests {
             (MapId::Aland, 18, 13),
             (MapId::HelsinkiPorvoo, 14, 10),
             (MapId::Kvarken, 20, 14),
+            (MapId::Porvoo, 16, 12),
+            (MapId::Pettu, 16, 12),
         ];
         for (id, want_n, want_dom) in cases {
             let m = build_map(id);
             m.validate().unwrap_or_else(|e| panic!("{id:?} failed validate: {e}"));
             assert_eq!(m.len(), want_n);
             assert_eq!(m.domination_target(), want_dom);
+        }
+        assert_eq!(MapId::HelsinkiPorvoo.display(), "Helsinki");
+        let hel = build_map(MapId::HelsinkiPorvoo);
+        for (idx, want_name) in [
+            (8, "Kulosaari"),
+            (9, "Katajaluoto"),
+            (10, "Vartiosaari"),
+            (11, "Lauttasaari"),
+            (12, "Melkki"),
+            (13, "Kuivasaari"),
+        ] {
+            assert_eq!(hel.islands[idx].name, want_name);
         }
     }
 
@@ -663,7 +764,14 @@ mod tests {
 
     #[test]
     fn test_u_m5_sizes_and_equal_start_production() {
-        for id in [MapId::Turku, MapId::Aland, MapId::HelsinkiPorvoo, MapId::Kvarken] {
+        for id in [
+            MapId::Turku,
+            MapId::Aland,
+            MapId::HelsinkiPorvoo,
+            MapId::Kvarken,
+            MapId::Porvoo,
+            MapId::Pettu,
+        ] {
             let m = build_map(id);
             for sz in IslandSize::ALL {
                 assert!(
@@ -693,6 +801,8 @@ mod tests {
             MapId::Aland,
             MapId::HelsinkiPorvoo,
             MapId::Kvarken,
+            MapId::Porvoo,
+            MapId::Pettu,
             MapId::Random(4821),
         ] {
             assert_eq!(MapId::from_key(id.key(), id.seed()), Some(id));

@@ -1,6 +1,27 @@
-# Saaristo: status (v0.2.0, Preview)
+# Saaristo: status (prototype v0.2.1, Preview)
 
 _Updated 2026-12-12._
+
+## v0.2.1: Porvoo and Pettu maps, Helsinki rename, renderer-independent wave test, phone map fill
+
+- **New maps (`src/map.rs`, `src/maps.rs`)**: Added **Porvoo** (`porvoo`, 16 islands, domination 12, `shape_seed` map index 5) and **Pettu** (`pettu`, 16 islands in Salo/Särkisalo, domination 12, `shape_seed` map index 6), both passing `MapDef::validate()` and full AI turn/match and v2 save/resume tests.
+- **Helsinki rename**: Kept save/settings key `"helsinki"`, renamed every user-visible display/chip/a11y label from `"Helsinki–Porvoo"` to `"Helsinki"`, and renamed eastern island slots `#8..#13` to Helsinki islands (`Kulosaari`, `Katajaluoto`, `Vartiosaari`, `Lauttasaari`, `Melkki`, `Kuivasaari`) while preserving positions, sizes, goods, lanes, and starts.
+- **7-map setup grid (`src/main.rs`, `web/index.html`)**: 2×3 fixed-area grid (`Turku · 16`, `Åland · 18`, `Helsinki · 14`, `Kvarken · 20`, `Porvoo · 16`, `Pettu · 16`) plus `Random #<seed>` row (splitting cleanly with `New layout` when Random is active), all `>= 44 px` touch targets and `>= 14 px` text without clipping across `360×780`, `412×915`, `844×390`, `820×1180`, and `1440×900`.
+- **Phone portrait map fill & popup layout (`src/terrain.rs`, `src/render.rs`)**: Fixed offscreen `TerrainCache` FBO rebuild inheriting screen-space `glScissor` (which previously clipped an `88 px` strip off the bottom of the cached terrain texture on phones), extended portrait `chart_rect` to fill `map_rect` down to the dock, Linear-settled `eased_map_h` in 150 ms, and added badge/label collision avoidance to transient `+N Good` floating popups.
+- **Renderer-independent `E-V2` & expanded e2e (`tests/e2e/run.mjs`)**: Replaced fixed frame-count `0.1%..8%` wave check with a time-and-frame-windowed rAF check comparing animated diff (`0.1% < diff < 35%` and `> reduced_motion`) against the `reduced_motion=1` baseline (`<= 0.05%`); extended `setup`, `readability`, and `shots` suites to all 7 maps across all 5 viewports in light and dark (**200 verified screenshots**).
+- **Sizes & verification**:
+  - Release WASM: **652,280 bytes raw (~637.0 KiB), 250,625 bytes gzip (~244.8 KiB)** (within the 266,240-byte / 260 KiB budget).
+  - `cargo test`: **46/46** passing; `cargo clippy` clean on both native and `wasm32-unknown-unknown`.
+  - Playwright e2e (`node tests/e2e/run.mjs`): all 7 suites (`a11y`, `session`, `setup`, `resume`, `readability`, `qa`, `shots` — 200 PNGs) passing locally with zero console/WebGL/page errors; manual screenshot review confirmed clean labels, full portrait map fill, and non-overlapping 7-map setup cards on `360×780` and `412×915` light and dark.
+
+## Known weaknesses
+
+- Market uses deterministic 1-mark supply steps and end-of-round drift without random M.U.L.E. colony events (storms, tar fires, bumper catches) yet.
+- Unit movement repositions 1 unit per tap between adjacent owned islands rather than offering a multi-unit slider for large stacks.
+- In-canvas typography uses macroquad's built-in bitmap font with vector badges rather than a custom Nordic display typeface.
+- Online multiplayer (`PlayerKind::Remote`) is unimplemented, though `GameState` and `Action` are pure, deterministic, and v2-serializable.
+
+---
 
 ## v0.2.0 (cf68061): archipelago rework
 

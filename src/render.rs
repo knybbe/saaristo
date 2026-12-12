@@ -111,9 +111,9 @@ impl Layout {
         };
 
         let max_w = (map_rect.h * 1.68).max(320.0).min(map_rect.w);
-        let max_h = (map_rect.w * 1.45).max(240.0).min(map_rect.h);
+        let max_h = (map_rect.w * 1.95).max(240.0).min(map_rect.h);
         let cw = max_w.min(1060.0);
-        let ch = max_h.min(860.0);
+        let ch = max_h.min(960.0);
         let chart_rect = Rect::new(
             (map_rect.x + (map_rect.w - cw) * 0.5).round(),
             (map_rect.y + (map_rect.h - ch) * 0.5).round(),
@@ -153,9 +153,18 @@ impl Layout {
     }
 
     pub fn island_base_pos(&self, def: &IslandDef) -> Vec2 {
+        let portrait = self.chart_rect.h > self.chart_rect.w * 1.12;
         let pad_x = (self.chart_rect.w * 0.05).clamp(16.0, 36.0);
-        let pad_top = (self.chart_rect.h * 0.04).clamp(14.0, 28.0);
-        let pad_bot = (self.chart_rect.h * 0.065).clamp(22.0, 40.0);
+        let pad_top = if portrait {
+            (self.chart_rect.h * 0.026).clamp(14.0, 20.0)
+        } else {
+            (self.chart_rect.h * 0.04).clamp(14.0, 28.0)
+        };
+        let pad_bot = if portrait {
+            (self.chart_rect.h * 0.015).clamp(6.0, 12.0)
+        } else {
+            (self.chart_rect.h * 0.065).clamp(22.0, 40.0)
+        };
         let inner_w = (self.chart_rect.w - pad_x * 2.0).max(120.0);
         let inner_h = (self.chart_rect.h - pad_top - pad_bot).max(120.0);
         vec2(
@@ -175,7 +184,13 @@ impl Layout {
 
     pub fn base_island_radius(&self, n_islands: usize) -> f32 {
         let n = (n_islands.max(12)) as f32;
-        ((self.chart_rect.w.min(self.chart_rect.h) * 0.62 / n.sqrt()) * 0.5).clamp(13.5, 36.0)
+        let portrait_scale = if self.chart_rect.h > self.chart_rect.w * 1.25 {
+            1.08
+        } else {
+            1.0
+        };
+        ((self.chart_rect.w.min(self.chart_rect.h) * portrait_scale * 0.62 / n.sqrt()) * 0.5)
+            .clamp(13.5, 38.0)
     }
 
     pub fn island_visual_radius(&self, map: &MapDef, id: usize, view: MapView) -> f32 {
@@ -623,8 +638,12 @@ pub fn draw_map(
     let map = &st.gs.map;
     let n = map.len();
 
-    // Clip map rendering strictly to `layout.map_rect` so zoomed terrain never bleeds into side docks.
+    // Build/update terrain render target BEFORE enabling screen-space scissor so glScissor
+    // never clips the offscreen FBO during cache generation.
     let dpi = ui.dpi;
+    cache.prepare(st.geom, map, layout, dpi, &theme, st.zoom_bucket);
+
+    // Clip map rendering strictly to `layout.map_rect` so zoomed terrain never bleeds into side docks.
     unsafe {
         get_internal_gl().flush();
         get_internal_gl().quad_gl.scissor(Some((
@@ -636,15 +655,7 @@ pub fn draw_map(
     }
 
     // Layers 1..5: Cached procedural archipelago terrain
-    cache.draw(
-        st.geom,
-        map,
-        layout,
-        st.view,
-        dpi,
-        &theme,
-        st.zoom_bucket,
-    );
+    cache.blit(layout, st.view);
 
     // Layer 6: Animated (or reduced-motion static) deep-water waves
     draw_waves(st.geom, layout, st.view, &theme, st.time, st.waves_frozen);
@@ -916,7 +927,9 @@ pub fn draw_map(
         }
     }
 
-    // Layer 11: Floating "+N Good" production popups (>= 16 px text on a solid plate)
+    // Layer 11: Floating "+N Good" production popups (>= 16 px text on a solid plate),
+    // placed around each producing island to avoid covering badges, shown labels, or other popups.
+    let mut placed_popups: Vec<Rect> = Vec::with_capacity(st.popups.len());
     for pop in st.popups {
         if pop.island >= n {
             continue;
@@ -925,20 +938,60 @@ pub fn draw_map(
         let r = layout.island_visual_radius(map, pop.island, st.view);
         let prog = (1.0 - pop.t / 1.7).clamp(0.0, 1.0);
         let alpha = (1.0 - prog * prog).clamp(0.0, 1.0);
-        let py = (c.y - r - 12.0 - prog * 14.0).max(mr.y + 16.0);
+        let drift_y = prog * 12.0;
         let label = format!("+{} {}", pop.amount, pop.good.name());
         let pop_sz = 16.0;
         let lw = ui.text_size(&label, pop_sz).x + 12.0;
         let lh = 22.0;
-        let px = (c.x - r * 0.2).clamp(mr.x + lw * 0.5 + 4.0, mr.right() - lw * 0.5 - 4.0);
-        let pr = Rect::new(px - lw * 0.5, py - lh * 0.5, lw, lh);
+
+        let cand_centers = [
+            vec2(c.x, c.y - r - 13.0 - drift_y),
+            vec2(c.x + r + lw * 0.5 + 5.0, c.y - 6.0 - drift_y * 0.6),
+            vec2(c.x - r - lw * 0.5 - 5.0, c.y - 6.0 - drift_y * 0.6),
+            vec2(c.x + r * 0.7 + lw * 0.35, c.y - r - 11.0 - drift_y),
+            vec2(c.x - r * 0.7 - lw * 0.35, c.y - r - 11.0 - drift_y),
+            vec2(c.x, c.y + r + 14.0 - drift_y * 0.4),
+        ];
+
+        let mut best_pr = Rect::new(0.0, 0.0, lw, lh);
+        let mut best_pen = i32::MAX;
+        for cc in cand_centers {
+            let cx = cc.x.clamp(mr.x + lw * 0.5 + 4.0, mr.right() - lw * 0.5 - 4.0);
+            let cy = cc.y.clamp(mr.y + lh * 0.5 + 4.0, mr.bottom() - lh * 0.5 - 4.0);
+            let cand_r = Rect::new((cx - lw * 0.5).round(), (cy - lh * 0.5).round(), lw, lh);
+            let mut pen = 0i32;
+            for pp in &placed_popups {
+                if rects_overlap(cand_r, *pp, 2.0) {
+                    pen += 100;
+                }
+            }
+            for bb in &badges {
+                if rects_overlap(cand_r, bb.rect, 2.0) {
+                    pen += 40;
+                }
+            }
+            for lb in &labels {
+                if lb.mode != LabelMode::Hidden && rects_overlap(cand_r, lb.rect, 1.0) {
+                    pen += 12;
+                }
+            }
+            if pen < best_pen {
+                best_pen = pen;
+                best_pr = cand_r;
+                if pen == 0 {
+                    break;
+                }
+            }
+        }
+        placed_popups.push(best_pr);
+
         let bg = Color::new(theme.panel.r, theme.panel.g, theme.panel.b, 0.96 * alpha);
         let edge = Color::new(theme.gold.r, theme.gold.g, theme.gold.b, alpha);
-        ui.plate(pr, bg, Some(edge));
+        ui.plate(best_pr, bg, Some(edge));
         ui.text(
             &label,
-            px,
-            py,
+            best_pr.x + best_pr.w * 0.5,
+            best_pr.y + best_pr.h * 0.5,
             pop_sz,
             Color::new(theme.ink.r, theme.ink.g, theme.ink.b, alpha),
             Align::Center,
@@ -1169,6 +1222,75 @@ mod tests {
                 LabelMode::Full,
                 "selected island {sel} did not get Full label"
             );
+        }
+    }
+
+    #[test]
+    fn test_layout_labels_porvoo_pettu_helsinki_portrait_no_overlaps() {
+        let measure = |s: &str, sz: f32| -> f32 { s.chars().count() as f32 * (sz * 0.52) };
+        for (sw, sh) in [(360.0, 780.0), (412.0, 915.0)] {
+            let layout = Layout::compute(sw, sh, 176.0, None);
+            for mid in [MapId::Porvoo, MapId::Pettu, MapId::HelsinkiPorvoo] {
+                let map = build_map(mid);
+                let build_inputs = |selected: Option<usize>| -> Vec<LabelInput> {
+                    map.islands
+                        .iter()
+                        .map(|d| {
+                            let is_sel = selected == Some(d.id);
+                            LabelInput {
+                                id: d.id,
+                                pos: layout.island_pos(&map, d.id, MapView::default()),
+                                radius: layout.island_visual_radius(&map, d.id, MapView::default()),
+                                size: d.size,
+                                name: d.name.clone(),
+                                short: d.short.clone(),
+                                badge_text: if is_sel { "Y 4/9".into() } else { "Y 4".into() },
+                                badge_font_px: 15.0,
+                                label_font_px: 14.0,
+                                selected: is_sel,
+                                focused: false,
+                                in_battle: false,
+                            }
+                        })
+                        .collect()
+                };
+                let (badges, labels) = layout_labels(&build_inputs(None), layout.map_rect, &measure);
+                assert_eq!(badges.len(), map.len());
+                for b in &badges {
+                    assert!(inside_bounds(b.rect, layout.map_rect, 0.0));
+                }
+                for i in 0..badges.len() {
+                    for j in (i + 1)..badges.len() {
+                        assert!(!rects_overlap(badges[i].rect, badges[j].rect, 0.0));
+                    }
+                }
+                let shown: Vec<&LabelBox> = labels
+                    .iter()
+                    .filter(|l| l.mode != LabelMode::Hidden)
+                    .collect();
+                assert!(
+                    shown.len() * 4 >= map.len() * 3,
+                    "{mid:?} at {sw}x{sh}: too few labels shown ({}/{})",
+                    shown.len(),
+                    map.len()
+                );
+                for l in &shown {
+                    assert!(inside_bounds(l.rect, layout.map_rect, 0.0));
+                    for b in &badges {
+                        assert!(!rects_overlap(l.rect, b.rect, 0.0));
+                    }
+                }
+                for i in 0..shown.len() {
+                    for j in (i + 1)..shown.len() {
+                        assert!(!rects_overlap(shown[i].rect, shown[j].rect, 0.0));
+                    }
+                }
+                for sel in 0..map.len() {
+                    let (_b, lbls) =
+                        layout_labels(&build_inputs(Some(sel)), layout.map_rect, &measure);
+                    assert_eq!(lbls[sel].mode, LabelMode::Full);
+                }
+            }
         }
     }
 }

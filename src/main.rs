@@ -1640,6 +1640,8 @@ impl App {
                         1 => MapId::Aland,
                         2 => MapId::HelsinkiPorvoo,
                         3 => MapId::Kvarken,
+                        5 => MapId::Porvoo,
+                        6 => MapId::Pettu,
                         _ => MapId::Random(self.rseed),
                     };
                     self.set_selected_map(mid, false);
@@ -1685,6 +1687,8 @@ impl App {
                         1 => MapId::Aland,
                         2 => MapId::HelsinkiPorvoo,
                         3 => MapId::Kvarken,
+                        5 => MapId::Porvoo,
+                        6 => MapId::Pettu,
                         _ => MapId::Random(self.rseed),
                     };
                     self.set_selected_map(mid, true);
@@ -2271,6 +2275,8 @@ impl App {
                 1 => "map_aland".into(),
                 2 => "map_helsinki".into(),
                 3 => "map_kvarken".into(),
+                5 => "map_porvoo".into(),
+                6 => "map_pettu".into(),
                 _ => "map_random".into(),
             },
             ACT_RESUME => "resume".into(),
@@ -2310,46 +2316,59 @@ impl App {
     }
 
     fn draw_area_selector(&mut self, ix: f32, y_top: f32, iw: f32, preview_h: f32) -> f32 {
-        let gap = 6.0;
+        let gap = 5.0;
         let bh = 44.0;
         let bw3 = ((iw - gap * 2.0) / 3.0).floor();
         let is_rand = matches!(self.selected_map, MapId::Random(_));
 
-        // Row 1: Turku · 16 | Åland · 18 | Helsinki–Porvoo · 14
+        // Row 1: Turku · 16 | Åland · 18 | Helsinki · 14
         let row1 = [
             ("map_turku", MapId::Turku, "Turku · 16"),
             ("map_aland", MapId::Aland, "Åland · 18"),
             ("map_helsinki", MapId::HelsinkiPorvoo, "Helsinki · 14"),
         ];
         for (i, (id, mid, lbl)) in row1.into_iter().enumerate() {
-            let r = Rect::new(ix + i as f32 * (bw3 + gap), y_top, bw3, bh);
-            let full_lbl = if id == "map_helsinki" && bw3 >= 140.0 {
-                "Helsinki–Porvoo · 14"
+            let w = if i == 2 {
+                iw - 2.0 * (bw3 + gap)
             } else {
-                lbl
+                bw3
             };
-            if self.ui.button_toggle(id, r, full_lbl, self.selected_map == mid) {
+            let r = Rect::new(ix + i as f32 * (bw3 + gap), y_top, w, bh);
+            if self.ui.button_toggle(id, r, lbl, self.selected_map == mid) {
                 self.set_selected_map(mid, true);
                 self.audio.play(Sfx::Click);
                 self.log_state();
             }
         }
 
-        // Row 2: Kvarken · 20 | Random #seed | (New layout when Random selected)
+        // Row 2: Kvarken · 20 | Porvoo · 16 | Pettu · 16
         let y2 = y_top + bh + gap;
-        let rand_lbl = format!("Random #{}", self.rseed);
-        if is_rand {
-            let r_kv = Rect::new(ix, y2, bw3, bh);
-            let r_rd = Rect::new(ix + bw3 + gap, y2, bw3, bh);
-            let r_re = Rect::new(ix + 2.0 * (bw3 + gap), y2, iw - 2.0 * (bw3 + gap), bh);
-            if self
-                .ui
-                .button_toggle("map_kvarken", r_kv, "Kvarken · 20", false)
-            {
-                self.set_selected_map(MapId::Kvarken, true);
+        let row2 = [
+            ("map_kvarken", MapId::Kvarken, "Kvarken · 20"),
+            ("map_porvoo", MapId::Porvoo, "Porvoo · 16"),
+            ("map_pettu", MapId::Pettu, "Pettu · 16"),
+        ];
+        for (i, (id, mid, lbl)) in row2.into_iter().enumerate() {
+            let w = if i == 2 {
+                iw - 2.0 * (bw3 + gap)
+            } else {
+                bw3
+            };
+            let r = Rect::new(ix + i as f32 * (bw3 + gap), y2, w, bh);
+            if self.ui.button_toggle(id, r, lbl, self.selected_map == mid) {
+                self.set_selected_map(mid, true);
                 self.audio.play(Sfx::Click);
                 self.log_state();
             }
+        }
+
+        // Row 3: Random #seed (splits with New layout when Random selected)
+        let y3 = y2 + bh + gap;
+        let rand_lbl = format!("Random #{}", self.rseed);
+        if is_rand {
+            let bw2 = ((iw - gap) * 0.5).floor();
+            let r_rd = Rect::new(ix, y3, bw2, bh);
+            let r_re = Rect::new(ix + bw2 + gap, y3, iw - bw2 - gap, bh);
             if self.ui.button_toggle("map_random", r_rd, &rand_lbl, true) {
                 self.audio.play(Sfx::Click);
             }
@@ -2359,19 +2378,7 @@ impl App {
                 self.log_state();
             }
         } else {
-            let bw2 = ((iw - gap) * 0.5).floor();
-            let r_kv = Rect::new(ix, y2, bw2, bh);
-            let r_rd = Rect::new(ix + bw2 + gap, y2, iw - bw2 - gap, bh);
-            if self.ui.button_toggle(
-                "map_kvarken",
-                r_kv,
-                "Kvarken · 20",
-                self.selected_map == MapId::Kvarken,
-            ) {
-                self.set_selected_map(MapId::Kvarken, true);
-                self.audio.play(Sfx::Click);
-                self.log_state();
-            }
+            let r_rd = Rect::new(ix, y3, iw, bh);
             if self.ui.button_toggle("map_random", r_rd, &rand_lbl, false) {
                 let rseed = self.rseed;
                 self.set_selected_map(MapId::Random(rseed), true);
@@ -2380,7 +2387,7 @@ impl App {
             }
         }
 
-        let py = y2 + bh + 8.0;
+        let py = y3 + bh + 8.0;
         let prev_r = Rect::new(ix, py, iw, preview_h);
         draw_map_preview(&self.setup_geom, &self.setup_map, prev_r, &self.ui.theme);
 
@@ -2444,14 +2451,14 @@ impl App {
             let cw = if landscape_short {
                 (sw * 0.94).round().min(sw - 16.0)
             } else {
-                760.0f32.min(sw - 32.0)
+                800.0f32.min(sw - 32.0)
             };
             let ch = if landscape_short {
                 (sh - 16.0).min(376.0)
             } else if has_save {
-                474.0
+                482.0
             } else {
-                436.0
+                448.0
             };
             let card = Rect::new(
                 ((sw - cw) * 0.5).round(),
@@ -2497,15 +2504,15 @@ impl App {
             }
 
             let col_gap = if landscape_short { 14.0 } else { 22.0 };
-            let left_w = ((iw - col_gap) * 0.48).floor();
+            let left_w = ((iw - col_gap) * if landscape_short { 0.48 } else { 0.50 }).floor();
             let right_x = ix + left_w + col_gap;
             let right_w = iw - left_w - col_gap;
             let body_top = card.y + if landscape_short { 40.0 } else { 58.0 };
 
             let prev_h = if landscape_short {
-                (card.bottom() - body_top - 134.0).clamp(108.0, 145.0)
+                (card.bottom() - body_top - 182.0).clamp(100.0, 140.0)
             } else {
-                200.0
+                194.0
             };
             self.draw_area_selector(ix, body_top, left_w, prev_h);
 
@@ -2633,7 +2640,7 @@ impl App {
                 sw - 12.0
             };
             let prev_h = if tablet { 180.0 } else { 110.0 };
-            let mut ch: f32 = if tablet { 596.0 } else { 526.0 };
+            let mut ch: f32 = if tablet { 644.0 } else { 574.0 };
             if has_save {
                 ch += 52.0;
             }
@@ -4785,8 +4792,10 @@ impl App {
                     let map_opts = [
                         ("map_turku", "Turku archipelago (16 islands)", 0, matches!(self.selected_map, MapId::Turku)),
                         ("map_aland", "Åland (18 islands)", 1, matches!(self.selected_map, MapId::Aland)),
-                        ("map_helsinki", "Helsinki–Porvoo (14 islands)", 2, matches!(self.selected_map, MapId::HelsinkiPorvoo)),
+                        ("map_helsinki", "Helsinki (14 islands)", 2, matches!(self.selected_map, MapId::HelsinkiPorvoo)),
                         ("map_kvarken", "Kvarken (20 islands)", 3, matches!(self.selected_map, MapId::Kvarken)),
+                        ("map_porvoo", "Porvoo (16 islands)", 5, matches!(self.selected_map, MapId::Porvoo)),
+                        ("map_pettu", "Pettu (16 islands)", 6, matches!(self.selected_map, MapId::Pettu)),
                         ("map_random", "Random archipelago", 4, matches!(self.selected_map, MapId::Random(_))),
                     ];
                     for (id, lbl, arg, is_sel) in map_opts {
@@ -5141,11 +5150,11 @@ impl App {
             None => self.eased_map_h = Some(target_mh),
             Some(cur) => {
                 let diff = target_mh - cur;
-                if diff.abs() < 1.0 {
+                let max_step = (320.0 * dt).max(1.5);
+                if diff.abs() <= max_step {
                     self.eased_map_h = Some(target_mh);
                 } else {
-                    let step = diff * (dt / 0.15).min(1.0);
-                    self.eased_map_h = Some(cur + step);
+                    self.eased_map_h = Some(cur + diff.signum() * max_step);
                 }
             }
         }
