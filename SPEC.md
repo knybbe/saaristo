@@ -994,3 +994,51 @@ Short names if labels collide: follow the existing shortening scheme (e.g. Väh�
 - cargo test green incl. validation of all fixed maps and AI matches on Porvoo/Pettu; clippy clean (native + wasm32); web build within the gzip budget.
 - e2e all suites pass locally, including readability (E-V2).
 - Screenshots: Porvoo and Pettu on 412x915 light and dark look like the other maps, labels readable, no overlap; setup screen shows all 7 maps on 360/412 portrait.
+
+
+---
+
+# v0.2.2 addendum: legible font, resource symbols, reversible post-conquest troop move, stronger owner colours
+
+Kim (2026-12-16): "Pettu is nice, however font is really unreadable and the one character shortcut for fish tar timber is ambiguous, use symbols instead. Also, the distribution of troops should be reversible after attack if I accidentally click one too many, keep balancing rules otherwise. Also, coloring of who owns island and color difference is too little. Fix all of those"
+
+Current state (checked by Gameborg on the v0.2.1 shots): all canvas text uses macroquad's built-in ProggyClean pixel bitmap font (src/ui.rs mentions it), which looks thin and blocky at phone sizes. The HUD shows "T4 F1 W1". After a conquest the game moves units in automatically (src/sim.rs ~1049: move_in = (from.units - 1).min(cap).max(1)) and only reports "N units moved in (cap M)". Owner colours are pale shore rings that are hard to tell apart, especially in light mode.
+
+## 1. Font
+
+- Replace ProggyClean everywhere (HUD, labels, buttons, docks, dialogs, setup, results) with a legible, antialiased sans-serif with a good weight (e.g. embed a small OFL font such as Inter, Nunito Sans or Atkinson Hyperlegible, subset to VALID_GLYPHS incl. ä ö å Ä Ö Å – − × …, Regular + SemiBold/Bold). Embedding ~2 weights must keep gzipped WASM within the existing budget (266,240 B); subset aggressively. If embedding is impossible, another crisp antialiased approach is fine, but not a pixel font.
+- Load the font once at startup (lazy-load rules unchanged for WASM itself). Keep the pre-warmed glyph cache approach so no font-texture reallocation happens mid-session.
+- Minimum text size stays >= 14 CSS px on phone; keep contrast >= 4.5:1. Remove the ProggyClean punctuation substitutions if no longer needed.
+- Keep Finnish characters correct (Åland, Emäsalo, Vähä-Pellinki, Björnholma).
+
+## 2. Resource symbols instead of letters
+
+- Replace every one-letter resource shortcut (HUD "T4 F1 W1", standings line, harvest popups may keep words, produce/trade dock chips, trade buttons, unit-cost text "1 Tar + 1 Fish + 1 Timber", help/rules where letters are used) with a distinct pictogram drawn procedurally (vector shapes, no image assets):
+  - Tar: a tar barrel (dark brown/black barrel with hoops).
+  - Fish: a fish silhouette (blue).
+  - Timber: a log / stacked logs or a small pine (green/brown).
+  Each symbol must be recognisable at ~16-20 CSS px on phone, distinct in shape (not only colour), and work in light and dark.
+- Always pair the symbol with the number; where space allows keep the word (trade buttons already say "Buy 1 Tar").
+- Accessible labels: the a11y DOM and telemetry must expose the words ("Tar 4, Fish 1, Timber 1"), and desktop hover may show a tooltip with the word. Add a small legend in Help/Rules showing the three symbols.
+- Remove the letter abbreviations from the UI entirely.
+
+## 3. Reversible troop distribution after an attack
+
+- When a human player conquers an island, do not auto-finalise the move-in. Open a "Move troops" step in the battle dock: show source and conquered island, with "- N +" steppers (and tapping the conquered island adds one, tapping the source island or a minus removes one), plus "Confirm".
+- Rules unchanged: at least 1 unit must stay on the source island, at least 1 must move in, and the conquered island's capacity is the maximum (same as today: move_in in 1..=min(from.units-1, cap)). Default value = today's automatic value (the maximum), so confirming immediately gives exactly the old result.
+- Reversible: the player can decrease after increasing, any number of times, until Confirm. Disable + / - at the limits with a reason ("At least 1 must stay", "Island full (cap N)").
+- Implement as explicit sim actions (e.g. Action::SetMoveIn(n) / confirm) so the state stays serialisable and deterministic; AI keeps the current automatic behaviour. Save/resume must restore a pending move-in step. Keyboard: arrows change the number, Enter confirms.
+- Capacity/defence rules, dice and all other balancing stay unchanged. Unit tests: bounds, default equals old auto value, decrease after increase, save/resume mid-step.
+
+## 4. Stronger owner colours
+
+- Make ownership obvious at a glance on a 412 px phone in light and dark: give each seat a saturated, clearly different colour (e.g. blue, red, amber/orange, purple; check pairwise distinguishability and colour-blind safety), used for a thicker shore band / island tint (semi-transparent fill over the island land, ~35-55%) plus a strong outline. Neutral islands stay grey/stone with no seat colour.
+- Keep and strengthen the secondary cue for colour-blind players: owner letter badge plus a per-seat pattern or badge shape (existing patterns may be kept if clearly visible).
+- Selected/attack/move highlights must remain distinguishable from ownership colours.
+- Add a contrast/distinguishability unit test or e2e pixel check if practical.
+
+## 5. Version, tests, docs
+
+- Version 0.2.2 everywhere (Cargo.toml, badges, README, notes/STATUS.md).
+- Extend e2e: assert no "T<n> F<n> W<n>" letter shortcuts remain in telemetry/a11y text and the resource symbols are exposed by name; post-conquest move-in step: increase, decrease, confirm, and resume mid-step; screenshots include the move-in step and Pettu on 412x915 light and dark.
+- Acceptance: cargo test, clippy (native + wasm32) clean, web build within budget, all e2e suites pass; screenshots show the new font, symbols and stronger owner colours.
