@@ -15,7 +15,7 @@ use macroquad::prelude::*;
 
 use ai::{next_ai_action, play_full_ai_turn, AiTurnBudget};
 use audio::{Audio, Sfx};
-use map::{DefenceBonus, Good, MapDef, MapId};
+use map::{sort_by_key, DefenceBonus, Good, MapDef, MapId};
 use maps::build_map;
 use render::{
     compute_lane_highlights, compute_map_labels, compute_map_popups, draw_map, ActionHighlight,
@@ -3351,7 +3351,7 @@ impl App {
             Align::Left,
         );
         let mut order: Vec<u8> = self.gs.players.iter().map(|p| p.id).collect();
-        order.sort_by_key(|&a| std::cmp::Reverse(self.gs.wealth(a)));
+        sort_by_key(&mut order, |&a| std::cmp::Reverse(self.gs.wealth(a)));
         let mut y = top_y + hdr_off;
         for pid in order {
             let p = &self.gs.players[pid as usize];
@@ -4684,7 +4684,7 @@ impl App {
         y += if short { 20.0 } else if desk { 28.0 } else { 24.0 };
 
         let mut order: Vec<u8> = self.gs.players.iter().map(|p| p.id).collect();
-        order.sort_by_key(|&a| std::cmp::Reverse(self.gs.wealth(a)));
+        sort_by_key(&mut order, |&a| std::cmp::Reverse(self.gs.wealth(a)));
         let stat_sz = 16.0;
 
         for (rank, pid) in order.into_iter().enumerate() {

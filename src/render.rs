@@ -2,7 +2,7 @@
 
 use macroquad::prelude::*;
 
-use crate::map::{outline_rho_at, Good, IslandDef, IslandSize, MapDef};
+use crate::map::{outline_rho_at, sort_by_key, Good, IslandDef, IslandSize, MapDef};
 use crate::sim::{GameState, Phase};
 use crate::terrain::{
     draw_star_outline, draw_star_poly, draw_waves, TerrainCache, TerrainGeom,
@@ -409,7 +409,7 @@ pub fn layout_labels(
 
     // 2. Priority order for labels: selected -> focused -> battle -> Large -> Medium -> Small -> Skerry -> id.
     let mut order: Vec<usize> = (0..n).collect();
-    order.sort_by_key(|&idx| {
+    sort_by_key(&mut order, |&idx| {
         let it = &items[idx];
         (
             !it.selected,
@@ -684,7 +684,7 @@ pub fn layout_popups(
         .collect();
 
     let mut order: Vec<usize> = (0..m).collect();
-    order.sort_by_key(|&i| (metas[i].free_primaries, i));
+    sort_by_key(&mut order, |&i| (metas[i].free_primaries, i));
 
     let mut out = vec![Rect::new(0.0, 0.0, 0.0, 0.0); m];
     let mut placed: Vec<Rect> = Vec::with_capacity(m);

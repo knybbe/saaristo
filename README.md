@@ -87,7 +87,7 @@ cargo run --release
 ## Tests
 
 ```sh
-cargo test                    # 50 unit tests: 6 fixed maps + random, sizes, defence Monte-Carlo, move-in & v2 saves, AI balance, WCAG & Oklab owner colours, font glyphs, label layout
+cargo test                    # 51 unit tests: 6 fixed maps + random, sizes, defence Monte-Carlo, move-in & v2 saves, AI balance, WCAG & Oklab owner colours, font glyphs, label layout
 cd tests/e2e && npm ci
 node run.mjs                  # auto-serves site/, runs a11y + session + setup + resume + readability + qa + 210-shot matrix
 ```

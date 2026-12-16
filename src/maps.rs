@@ -3,7 +3,8 @@
 use std::collections::VecDeque;
 
 use crate::map::{
-    point_segment_dist, segments_intersect, Good, IslandDef, IslandSize, MapDef, MapId,
+    point_segment_dist, segments_intersect, sort_by, sort_by_key, Good, IslandDef, IslandSize,
+    MapDef, MapId,
 };
 use crate::sim::Rng;
 
@@ -417,7 +418,7 @@ fn try_generate_random(seed: u32, n: usize, rng: &mut Rng) -> Option<MapDef> {
             all_edges.push((i, j, len));
         }
     }
-    all_edges.sort_by(|a, b| a.2.partial_cmp(&b.2).unwrap());
+    sort_by(&mut all_edges, |a, b| a.2.total_cmp(&b.2));
 
     let edge_valid = |a: usize, b: usize, lanes: &[(usize, usize)]| -> bool {
         let pa = pts[a];
@@ -478,7 +479,7 @@ fn try_generate_random(seed: u32, n: usize, rng: &mut Rng) -> Option<MapDef> {
         return None;
     }
 
-    mst_lens.sort_by(|a, b| a.partial_cmp(b).unwrap());
+    sort_by(&mut mst_lens, |a, b| a.total_cmp(b));
     let median_mst = mst_lens[mst_lens.len() / 2];
 
     // Pass 1: len <= 1.7 * median(MST), both degrees < 5
@@ -636,7 +637,7 @@ fn try_generate_random(seed: u32, n: usize, rng: &mut Rng) -> Option<MapDef> {
         if cands.is_empty() {
             return None;
         }
-        cands.sort_by_key(|&nb| {
+        sort_by_key(&mut cands, |&nb| {
             let is_small_skerry = matches!(sizes[nb], IslandSize::Small | IslandSize::Skerry);
             let diff_good = goods[nb] != goods[main_id];
             let starves_med =

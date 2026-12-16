@@ -2,7 +2,7 @@
 
 use std::collections::VecDeque;
 
-use crate::map::{DefenceBonus, Good};
+use crate::map::{sort_by, sort_by_key, DefenceBonus, Good};
 use crate::sim::{Action, AiDifficulty, GameState, Phase};
 
 #[derive(Clone, Copy, Debug)]
@@ -119,11 +119,13 @@ pub fn find_runaway_leader(gs: &GameState) -> Option<u8> {
     if alive_wealth.len() < 2 {
         return None;
     }
-    alive_wealth.sort_by(|a, b| b.2.cmp(&a.2).then_with(|| b.1.cmp(&a.1)));
+    sort_by(&mut alive_wealth, |a, b| {
+        b.2.cmp(&a.2).then_with(|| b.1.cmp(&a.1))
+    });
     if alive_wealth[0].2 >= dom_thresh {
         return Some(alive_wealth[0].0);
     }
-    alive_wealth.sort_by_key(|a| std::cmp::Reverse(a.1));
+    sort_by_key(&mut alive_wealth, |a| std::cmp::Reverse(a.1));
     let (top_id, top_w, _) = alive_wealth[0];
     let second_w = alive_wealth[1].1.max(1);
     if top_w * 5 >= second_w * 6 {

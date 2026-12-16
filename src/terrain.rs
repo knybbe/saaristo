@@ -4,7 +4,7 @@
 use macroquad::prelude::*;
 
 pub use crate::map::island_outline;
-use crate::map::{outline_rho_at, point_segment_dist, IslandSize, MapDef, MapId};
+use crate::map::{outline_rho_at, point_segment_dist, sort_by, IslandSize, MapDef, MapId};
 use crate::render::{Layout, MapView};
 use crate::sim::Rng;
 use crate::ui::Theme;
@@ -495,7 +495,7 @@ fn render_static_terrain(geom: &TerrainGeom, map: &MapDef, layout: &Layout, them
                 pines.push(pp);
             }
         }
-        pines.sort_by(|a, b| a.y.partial_cmp(&b.y).unwrap());
+        sort_by(&mut pines, |a, b| a.y.total_cmp(&b.y));
         let ph = (r * 0.26).clamp(4.0, 9.5);
         let pw = ph * 0.74;
         let p_shadow = Color::new(0.0, 0.03, 0.04, 0.30);

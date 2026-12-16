@@ -3,7 +3,7 @@
 
 use std::rc::Rc;
 
-use crate::map::{DefenceBonus, Good, MapDef, MapId};
+use crate::map::{sort_by, DefenceBonus, Good, MapDef, MapId};
 
 pub const DEFAULT_ROUNDS: u32 = 12;
 pub const START_MARKS: i32 = 18;
@@ -465,7 +465,7 @@ pub fn apply_defence_bonus(bonus: DefenceBonus, def_dice: &mut Vec<u8>, rng: &mu
                 }
             }
             if rerolled {
-                def_dice.sort_unstable_by(|a, b| b.cmp(a));
+                sort_by(def_dice, |a, b| b.cmp(a));
             }
             *def_dice != before
         }
@@ -1126,8 +1126,8 @@ impl GameState {
         for _ in 0..def_count {
             def_dice.push(self.rng.roll_d6());
         }
-        att_dice.sort_unstable_by(|a, b| b.cmp(a));
-        def_dice.sort_unstable_by(|a, b| b.cmp(a));
+        sort_by(&mut att_dice, |a, b| b.cmp(a));
+        sort_by(&mut def_dice, |a, b| b.cmp(a));
         let def_dice_raw = def_dice.clone();
 
         let island_bonus = self.map.islands[to].size.defence();

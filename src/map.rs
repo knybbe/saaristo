@@ -598,3 +598,34 @@ pub fn outline_rho_at(outline: &[(f32, f32)], theta: f32) -> f32 {
     let r1 = outline[i1].0.hypot(outline[i1].1);
     r0 + (r1 - r0) * frac
 }
+
+// shortcut: O(n^2) insertion sort for <=231 items to omit core::slice::sort from WASM, switch to shell/heapsort if map size >60 islands
+pub fn sort_by<T, F: FnMut(&T, &T) -> std::cmp::Ordering>(slice: &mut [T], mut cmp: F) {
+    for i in 1..slice.len() {
+        let mut j = i;
+        while j > 0 && cmp(&slice[j - 1], &slice[j]) == std::cmp::Ordering::Greater {
+            slice.swap(j - 1, j);
+            j -= 1;
+        }
+    }
+}
+
+pub fn sort_by_key<T, K: Ord, F: FnMut(&T) -> K>(slice: &mut [T], mut key: F) {
+    sort_by(slice, |a, b| key(a).cmp(&key(b)));
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_small_sort_matches_std_stability() {
+        let mut empty: [i32; 0] = [];
+        sort_by(&mut empty, |a, b| a.cmp(b));
+        let mut items = vec![(3, 'a'), (1, 'b'), (2, 'c'), (1, 'd'), (3, 'e'), (2, 'f')];
+        let mut want = items.clone();
+        sort_by_key(&mut items, |x| x.0);
+        want.sort_by_key(|x| x.0);
+        assert_eq!(items, want);
+    }
+}
