@@ -1,6 +1,6 @@
 # Saaristo
 
-A turn-based strategy browser game (`v0.2.1`, Preview) — **Risk meets M.U.L.E. in the Finnish archipelago**.
+A turn-based strategy browser game (`v0.2.2`, Preview) — **Risk meets M.U.L.E. in the Finnish archipelago**.
 
 Play: https://knybbe.github.io/saaristo/
 
@@ -22,9 +22,9 @@ Command 12–22 islands across 7 areas — from bare outer skerries like Utö, S
 
 Each turn moves through three thumb-friendly phases:
 
-1. **Produce** — Every island you own harvests **Tar**, **Fish**, or **Timber** (`+1` to `+3` based on island size).
+1. **Produce** — Every island you own harvests **Tar** (dark barrel), **Fish** (blue fish), or **Timber** (green pine & log), `+1` to `+3` based on island size.
 2. **Trade** — Buy and sell goods for **Marks** on a shared archipelago market. Selling lowers prices, buying raises them (AI trades shift prices too), and prices drift 1 mark back toward equilibrium at the end of each round.
-3. **Conquer** — Spend **1 Tar + 1 Fish + 1 Timber** to raise `+1 Unit` (boat & crew) on an owned island up to its capacity. You can also open the **Market** (`T`) or tap **Buy missing** directly during Conquer. Tap your island (2+ units), then tap an **Attack** lane (crossed swords, solid red) to fight with Risk-style dice (up to 3 attacker dice vs up to 2 defender dice, ties to defender), or tap a **Move** lane (arrows, dashed green) to shift 1 unit.
+3. **Conquer** — Spend **1 Tar + 1 Fish + 1 Timber** to raise `+1 Unit` (boat & crew) on an owned island up to its capacity. You can also open the **Market** (`T`) or tap **Buy missing** directly during Conquer. Tap your island (2+ units), then tap an **Attack** lane (crossed swords, solid red) to fight with Risk-style dice (up to 3 attacker dice vs up to 2 defender dice, ties to defender), or tap a **Move** lane (arrows, dashed green) to shift 1 unit. When you conquer an island, a reversible **Move troops** step lets you adjust how many surviving attackers move in (`1` up to `min(total − 1, capacity)`) before confirming.
 
 ### Island Sizes
 
@@ -56,6 +56,7 @@ Each turn moves through three thumb-friendly phases:
 | Action | Touch | Mouse | Keyboard |
 | --- | --- | --- | --- |
 | Select / attack / move | Tap your island, then tap neighbor | Click your island, then click neighbor | Arrow keys move cursor (auto-pans), `Enter` select/act |
+| Post-conquest troop move-in | `−` / `+`, tap conquered/source island, then `Confirm` | Click `−` / `+` or island, then `Confirm` | Left/Down `−1`, Right/Up `+1`, `Enter` confirm |
 | Zoom & pan map | Two-finger pinch, drag on water, double-tap water or `Fit` to reset | Mouse wheel over map, left-drag on water, `Fit` to reset | `+` / `=` zoom in, `-` zoom out, `0` reset |
 | Standings sheet | Tap HUD standings strip | Click standings strip | `S` |
 | Market in Conquer | Tap `Market` (or `Buy missing`) | Click `Market` | `T` |
@@ -86,9 +87,9 @@ cargo run --release
 ## Tests
 
 ```sh
-cargo test                    # 46 unit tests: 6 fixed maps + random, sizes, defence Monte-Carlo, AI balance, v2 saves, WCAG contrast, label layout
+cargo test                    # 50 unit tests: 6 fixed maps + random, sizes, defence Monte-Carlo, move-in & v2 saves, AI balance, WCAG & Oklab owner colours, font glyphs, label layout
 cd tests/e2e && npm ci
-node run.mjs                  # auto-serves site/, runs a11y + session + setup + resume + readability + qa + 200-shot matrix
+node run.mjs                  # auto-serves site/, runs a11y + session + setup + resume + readability + qa + 210-shot matrix
 ```
 
 Override `BASE_URL` to verify a deployed build:
@@ -103,7 +104,7 @@ When `?debug=1` is present in the URL, machine-readable `SAARISTO {...}` telemet
 
 ## Tech
 
-Rust + [macroquad](https://github.com/not-fl3/macroquad) `0.4.16` compiled directly to `wasm32-unknown-unknown` without `wasm-bindgen` (`site/saaristo.wasm` ≤ 260 KiB gzip budget enforced in `scripts/build-web.sh`). Static archipelago terrain (sea gradients, layered shoals, trimmed ferry routes, rapakivi granite shores, pine woods, falu-red cottages, skerry seamarks) is rendered procedurally into a cached WebGL render target while pure deterministic simulation (`GameState` + `Action` + SplitMix64 RNG + v2 state serialization) remains render-free.
+Rust + [macroquad](https://github.com/not-fl3/macroquad) `0.4.16` compiled directly to `wasm32-unknown-unknown` without `wasm-bindgen` (`site/saaristo.wasm` ≤ 260 KiB gzip budget enforced in `scripts/build-web.sh`), with an embedded subset of **Atkinson Hyperlegible** pre-warmed into a linear-filtered glyph atlas at startup. Static archipelago terrain (sea gradients, layered shoals, trimmed ferry routes, rapakivi granite shores, pine woods, falu-red cottages, skerry seamarks) is rendered procedurally into a cached WebGL render target while pure deterministic simulation (`GameState` + `Action` + SplitMix64 RNG + v2 state serialization) remains render-free.
 
 ## Credits
 
@@ -113,4 +114,4 @@ Made for Newborg Game Labs. Design and code: Kim Nyberg.
 
 © 2026 Kim Nyberg. All rights reserved. See [LICENSE](LICENSE).
 
-Third-party Rust crates (macroquad and its dependencies, MIT / Apache-2.0) retain their own licences.
+Third-party Rust crates (macroquad and its dependencies, MIT / Apache-2.0) and the embedded subset of Atkinson Hyperlegible (© Braille Institute of America, Inc., SIL Open Font License 1.1; see [src/fonts/OFL.txt](src/fonts/OFL.txt)) retain their own licences.

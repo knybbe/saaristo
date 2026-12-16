@@ -3,7 +3,7 @@
 use std::collections::VecDeque;
 
 /// Pre-rasterised character set allowed on the canvas.
-pub const VALID_GLYPHS: &str = " !\"#$%&'()*+,-./0123456789:;<=>?@ABCDEFGHIJKLMNOPQRSTUVWXYZ[\\]^_`abcdefghijklmnopqrstuvwxyz{|}~äöåÄÖÅ·–−×…‹›";
+pub const VALID_GLYPHS: &str = " !\"#$%&'()*+,-./0123456789:;<=>?@ABCDEFGHIJKLMNOPQRSTUVWXYZ[\\]^_`abcdefghijklmnopqrstuvwxyz{|}~äöåÄÖÅ·–—−×…‹›";
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Hash)]
 #[repr(u8)]
@@ -293,29 +293,27 @@ impl MapDef {
 
     pub fn validate(&self) -> Result<(), String> {
         let n = self.len();
-        // (a) n in 12..=22
         if !(12..=22).contains(&n) {
-            return Err(format!("island count {n} outside 12..=22"));
+            return Err("island count outside 12..=22".into());
         }
         for (i, isl) in self.islands.iter().enumerate() {
-            if isl.id != i {
-                return Err(format!("island id mismatch at {i}: {}", isl.id));
-            }
-            if !(0.04..=0.96).contains(&isl.u) || !(0.04..=0.96).contains(&isl.v) {
-                return Err(format!("island {} out of normalized bounds: ({}, {})", isl.name, isl.u, isl.v));
+            if isl.id != i
+                || !(0.04..=0.96).contains(&isl.u)
+                || !(0.04..=0.96).contains(&isl.v)
+            {
+                return Err("island id or bounds invalid".into());
             }
         }
 
-        // (b) no two lanes properly intersect (shared endpoints allowed)
         for i in 0..self.lanes.len() {
             let (a0, a1) = self.lanes[i];
             if a0 >= n || a1 >= n || a0 == a1 {
-                return Err(format!("invalid lane ({a0}, {a1})"));
+                return Err("invalid lane".into());
             }
             for j in (i + 1)..self.lanes.len() {
                 let (b0, b1) = self.lanes[j];
                 if (a0 == b0 && a1 == b1) || (a0 == b1 && a1 == b0) {
-                    return Err(format!("duplicate lane ({a0}, {a1})"));
+                    return Err("duplicate lane".into());
                 }
                 if a0 == b0 || a0 == b1 || a1 == b0 || a1 == b1 {
                     continue;
@@ -325,12 +323,11 @@ impl MapDef {
                 let pb0 = (self.islands[b0].u, self.islands[b0].v);
                 let pb1 = (self.islands[b1].u, self.islands[b1].v);
                 if segments_intersect(pa0, pa1, pb0, pb1) {
-                    return Err(format!("lanes ({a0},{a1}) and ({b0},{b1}) cross"));
+                    return Err("lanes cross".into());
                 }
             }
         }
 
-        // (c) graph connected
         let mut seen = vec![false; n];
         let mut q = VecDeque::new();
         seen[0] = true;
@@ -347,83 +344,57 @@ impl MapDef {
             return Err("map graph is disconnected".into());
         }
 
-        // (d) min degree >= 2, max degree <= 6
         for i in 0..n {
-            let deg = self.neighbors(i).len();
-            if !(2..=6).contains(&deg) {
-                return Err(format!("island {} ({}) has degree {deg}", i, self.islands[i].name));
+            if !(2..=6).contains(&self.neighbors(i).len()) {
+                return Err("degree outside 2..=6".into());
             }
         }
 
-        // (e) every lane's distance to every non-endpoint island centre >= 0.05
         for &(a, b) in &self.lanes {
             let pa = (self.islands[a].u, self.islands[a].v);
             let pb = (self.islands[b].u, self.islands[b].v);
             for (k, isl) in self.islands.iter().enumerate() {
-                if k == a || k == b {
-                    continue;
-                }
-                let d = point_segment_dist((isl.u, isl.v), pa, pb);
-                if d < 0.0499 {
-                    return Err(format!(
-                        "lane ({a},{b}) passes too close ({d:.4}) to island {k} ({})",
-                        isl.name
-                    ));
+                if k != a && k != b && point_segment_dist((isl.u, isl.v), pa, pb) < 0.0499 {
+                    return Err("lane too close to island".into());
                 }
             }
         }
 
-        // (f) island centres pairwise >= 0.45 / sqrt(n)
         let min_pair = 0.45 / (n as f32).sqrt();
         for i in 0..n {
             for j in (i + 1)..n {
-                let dx = self.islands[i].u - self.islands[j].u;
-                let dy = self.islands[i].v - self.islands[j].v;
-                let d = (dx * dx + dy * dy).sqrt();
+                let d = (self.islands[i].u - self.islands[j].u)
+                    .hypot(self.islands[i].v - self.islands[j].v);
                 if d + 1e-4 < min_pair {
-                    return Err(format!("islands {i} and {j} too close: {d:.4} < {min_pair:.4}"));
+                    return Err("islands too close".into());
                 }
             }
         }
 
-        // (g) & (h) start pairs valid & 8 start islands distinct
         let mut used_starts = Vec::with_capacity(8);
-        for (seat, &(main_id, out_id)) in self.starts.iter().enumerate() {
-            if main_id >= n || out_id >= n {
-                return Err(format!("seat {seat} start out of bounds"));
-            }
-            if !self.are_adjacent(main_id, out_id) {
-                return Err(format!("seat {seat} starts ({main_id}, {out_id}) not adjacent"));
-            }
-            if self.islands[main_id].size != IslandSize::Medium {
-                return Err(format!(
-                    "seat {seat} main island {main_id} is {:?}, expected Medium",
-                    self.islands[main_id].size
-                ));
-            }
-            if !matches!(self.islands[out_id].size, IslandSize::Small | IslandSize::Skerry) {
-                return Err(format!(
-                    "seat {seat} outpost {out_id} is {:?}, expected Small or Skerry",
-                    self.islands[out_id].size
-                ));
-            }
-            if used_starts.contains(&main_id) || used_starts.contains(&out_id) || main_id == out_id {
-                return Err(format!("duplicate start island in seat {seat}"));
+        for &(main_id, out_id) in &self.starts {
+            if main_id >= n
+                || out_id >= n
+                || !self.are_adjacent(main_id, out_id)
+                || self.islands[main_id].size != IslandSize::Medium
+                || !matches!(self.islands[out_id].size, IslandSize::Small | IslandSize::Skerry)
+                || used_starts.contains(&main_id)
+                || used_starts.contains(&out_id)
+                || main_id == out_id
+            {
+                return Err("invalid seat start pair".into());
             }
             used_starts.push(main_id);
             used_starts.push(out_id);
         }
 
-        // (i) for fixed maps, no lane connects islands of different seats' start pairs
         if !matches!(self.id, MapId::Random(_)) {
             for s1 in 0..4 {
                 for s2 in (s1 + 1)..4 {
                     for &a in &[self.starts[s1].0, self.starts[s1].1] {
                         for &b in &[self.starts[s2].0, self.starts[s2].1] {
                             if self.are_adjacent(a, b) {
-                                return Err(format!(
-                                    "fixed map has lane between seat {s1} island {a} and seat {s2} island {b}"
-                                ));
+                                return Err("adjacent seat starts".into());
                             }
                         }
                     }
@@ -431,46 +402,43 @@ impl MapDef {
             }
         }
 
-        // (j) start units (4 main, 2 outpost) and neutral garrisons <= capacity
         for &(main_id, out_id) in &self.starts {
-            if 4 > self.islands[main_id].size.capacity() {
-                return Err("start main exceeds capacity".into());
-            }
-            if 2 > self.islands[out_id].size.capacity() {
-                return Err("start outpost exceeds capacity".into());
+            if 4 > self.islands[main_id].size.capacity()
+                || 2 > self.islands[out_id].size.capacity()
+            {
+                return Err("start exceeds capacity".into());
             }
         }
-        for isl in &self.islands {
-            if isl.size.neutral_garrison() > isl.size.capacity() {
-                return Err(format!("neutral garrison exceeds capacity for {:?}", isl.size));
-            }
+        if self
+            .islands
+            .iter()
+            .any(|isl| isl.size.neutral_garrison() > isl.size.capacity())
+        {
+            return Err("neutral garrison exceeds capacity".into());
         }
 
-        // (k) all three goods present >= 3 times
         let mut gcounts = [0usize; 3];
         for isl in &self.islands {
             gcounts[isl.good.idx()] += 1;
         }
-        for (gi, &cnt) in gcounts.iter().enumerate() {
-            if cnt < 3 {
-                return Err(format!("good {gi} appears only {cnt} times (< 3)"));
-            }
+        if gcounts.iter().any(|&c| c < 3) {
+            return Err("good count < 3".into());
         }
 
-        // (l) names unique and every char in VALID_GLYPHS
         for i in 0..n {
             let name = &self.islands[i].name;
             let short = &self.islands[i].short;
-            if name.is_empty() || short.is_empty() {
-                return Err(format!("island {i} has empty name/short"));
+            if name.is_empty()
+                || short.is_empty()
+                || name
+                    .chars()
+                    .chain(short.chars())
+                    .any(|c| !VALID_GLYPHS.contains(c))
+            {
+                return Err("unsupported glyph in island name".into());
             }
-            if let Some(ch) = name.chars().chain(short.chars()).find(|&c| !VALID_GLYPHS.contains(c)) {
-                return Err(format!("island {name} contains unsupported glyph '{ch}'"));
-            }
-            for other in self.islands.iter().skip(i + 1) {
-                if other.name == *name {
-                    return Err(format!("duplicate island name {name}"));
-                }
+            if self.islands.iter().skip(i + 1).any(|o| o.name == *name) {
+                return Err("duplicate island name".into());
             }
         }
 

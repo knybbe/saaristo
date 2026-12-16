@@ -267,6 +267,36 @@ pub struct MatchOutcome {
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct PendingMoveIn {
+    pub from: usize,
+    pub to: usize,
+    pub moved_in: i32,
+    pub max_move: i32,
+}
+
+impl PendingMoveIn {
+    pub fn minus_block(&self) -> Option<&'static str> {
+        if self.moved_in <= 1 {
+            Some("At least 1 must move in")
+        } else {
+            None
+        }
+    }
+
+    pub fn plus_block(&self, total_units: i32, to_cap: i32) -> Option<String> {
+        if self.moved_in < self.max_move {
+            None
+        } else if self.moved_in >= to_cap && total_units - self.moved_in > 1 {
+            Some(format!("Island full (cap {to_cap})"))
+        } else if total_units - self.moved_in <= 1 && self.moved_in < to_cap {
+            Some("At least 1 must stay".to_string())
+        } else {
+            Some(format!("Island full (cap {to_cap})"))
+        }
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Action {
     NextPhase,
     Buy(Good),
@@ -274,6 +304,8 @@ pub enum Action {
     RaiseUnit { island: usize },
     Attack { from: usize, to: usize },
     MoveUnit { from: usize, to: usize },
+    SetMoveIn(i32),
+    ConfirmMoveIn,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -352,6 +384,18 @@ pub enum SimEvent {
         to: usize,
     },
     Battle(BattleResult),
+    MoveInAdjusted {
+        player: u8,
+        from: usize,
+        to: usize,
+        moved_in: i32,
+    },
+    MoveInConfirmed {
+        player: u8,
+        from: usize,
+        to: usize,
+        moved_in: i32,
+    },
     PhaseChanged {
         player: u8,
         round: u32,
@@ -540,6 +584,8 @@ pub struct GameState {
     pub outcome: Option<MatchOutcome>,
     /// Tracks whether current player has already collected production for this turn.
     pub produced_this_turn: bool,
+    /// Pending post-conquest troop distribution step for human seats (reversible until confirmed).
+    pub pending_move: Option<PendingMoveIn>,
 }
 
 const AI_NAMES: [&str; 3] = ["Kari", "Signe", "Olof"];
@@ -617,6 +663,7 @@ impl GameState {
             market: Market::new(),
             outcome: None,
             produced_this_turn: false,
+            pending_move: None,
         };
         let events = gs.run_production();
         (gs, events)
@@ -845,10 +892,52 @@ impl GameState {
         if self.outcome.is_some() {
             return Err("Match is already over");
         }
+        if self.pending_move.is_some()
+            && !matches!(action, Action::SetMoveIn(_) | Action::ConfirmMoveIn)
+        {
+            return Err("Confirm troop move-in first");
+        }
         let mut events = Vec::new();
         let pid = self.current as u8;
 
         match action {
+            Action::SetMoveIn(n) => {
+                let Some(mut pm) = self.pending_move else {
+                    return Err("No troop move-in pending");
+                };
+                let total = self.islands[pm.from].units + self.islands[pm.to].units;
+                let cap = self.capacity(pm.to);
+                if n < 1 {
+                    return Err("At least 1 must move in");
+                }
+                if n > cap {
+                    return Err("Island full");
+                }
+                if total - n < 1 {
+                    return Err("At least 1 must stay");
+                }
+                self.islands[pm.to].units = n;
+                self.islands[pm.from].units = total - n;
+                pm.moved_in = n;
+                self.pending_move = Some(pm);
+                events.push(SimEvent::MoveInAdjusted {
+                    player: pid,
+                    from: pm.from,
+                    to: pm.to,
+                    moved_in: n,
+                });
+            }
+            Action::ConfirmMoveIn => {
+                let Some(pm) = self.pending_move.take() else {
+                    return Err("No troop move-in pending");
+                };
+                events.push(SimEvent::MoveInConfirmed {
+                    player: pid,
+                    from: pm.from,
+                    to: pm.to,
+                    moved_in: pm.moved_in,
+                });
+            }
             Action::Buy(good) => {
                 if self.phase == Phase::Produce {
                     return Err("Trading is not allowed in the Produce phase");
@@ -959,6 +1048,19 @@ impl GameState {
                         }
                     }
                     self.check_midgame_outcome(&mut events);
+                    if self.outcome.is_none()
+                        && self.players[self.current].kind == PlayerKind::Human
+                    {
+                        let total = self.islands[from].units + self.islands[to].units;
+                        let cap = self.capacity(to);
+                        let max_move = (total - 1).min(cap).max(1);
+                        self.pending_move = Some(PendingMoveIn {
+                            from,
+                            to,
+                            moved_in: self.islands[to].units,
+                            max_move,
+                        });
+                    }
                 }
             }
             Action::NextPhase => match self.phase {
@@ -1251,6 +1353,12 @@ impl GameState {
             let own: i32 = isl.owner.map(|v| v as i32).unwrap_or(-1);
             s.push_str(&format!("{},{}", own, isl.units));
         }
+        if let Some(pm) = self.pending_move {
+            s.push_str(&format!(
+                "|{},{},{},{}",
+                pm.from, pm.to, pm.moved_in, pm.max_move
+            ));
+        }
         s
     }
 
@@ -1259,7 +1367,7 @@ impl GameState {
         if parts.first() == Some(&"v1") {
             return Err("unsupported save version");
         }
-        if parts.len() != 15 || parts[0] != "v2" {
+        if (parts.len() != 15 && parts.len() != 16) || parts[0] != "v2" {
             return Err("invalid format");
         }
         let map_seed: u32 = parts[2].parse().map_err(|_| "bad map seed")?;
@@ -1392,6 +1500,45 @@ impl GameState {
             });
         }
 
+        let pending_move = if parts.len() == 16 && !parts[15].is_empty() && parts[15] != "none" {
+            if phase != Phase::Conquer || outcome.is_some() {
+                return Err("bad pending move state");
+            }
+            let pf: Vec<&str> = parts[15].split(',').collect();
+            if pf.len() != 4 {
+                return Err("bad pending move fields");
+            }
+            let from: usize = pf[0].parse().map_err(|_| "bad pending from")?;
+            let to: usize = pf[1].parse().map_err(|_| "bad pending to")?;
+            let moved_in: i32 = pf[2].parse().map_err(|_| "bad pending moved_in")?;
+            let max_move: i32 = pf[3].parse().map_err(|_| "bad pending max_move")?;
+            if from >= map.len() || to >= map.len() || from == to || !map.are_adjacent(from, to) {
+                return Err("bad pending islands");
+            }
+            if islands[from].owner != Some(current as u8)
+                || islands[to].owner != Some(current as u8)
+            {
+                return Err("bad pending owner");
+            }
+            if islands[from].units < 1 || islands[to].units != moved_in {
+                return Err("bad pending unit totals");
+            }
+            let expected_max = (islands[from].units + islands[to].units - 1)
+                .min(map.islands[to].size.capacity())
+                .max(1);
+            if moved_in < 1 || moved_in > max_move || max_move != expected_max {
+                return Err("bad pending bounds");
+            }
+            Some(PendingMoveIn {
+                from,
+                to,
+                moved_in,
+                max_move,
+            })
+        } else {
+            None
+        };
+
         Ok(GameState {
             map,
             seed,
@@ -1408,6 +1555,7 @@ impl GameState {
             },
             outcome,
             produced_this_turn,
+            pending_move,
         })
     }
 }
@@ -2234,5 +2382,116 @@ mod tests {
         assert_eq!(Settings::parse("map=porvoo").map, MapId::Porvoo);
         assert_eq!(Settings::parse("map=pettu").map, MapId::Pettu);
         assert_eq!(Settings::parse("map=helsinki").map, MapId::HelsinkiPorvoo);
+    }
+
+    #[test]
+    fn test_reversible_post_conquest_move_in_bounds_default_and_save_resume() {
+        let (mut gs, _) = GameState::new(&cfg_turku(777, 1, AiDifficulty::Normal, 12));
+        gs.apply(Action::NextPhase).unwrap();
+        gs.apply(Action::NextPhase).unwrap();
+
+        // Case 1: Berghamn (8, Medium) with 6 units conquers Houtskär (4, Medium, cap 9).
+        gs.islands[8].units = 6;
+        gs.islands[4] = IslandState {
+            owner: None,
+            units: 1,
+        };
+        let mut att_lost = 0;
+        loop {
+            let evs = gs.apply(Action::Attack { from: 8, to: 4 }).unwrap();
+            let b = evs
+                .into_iter()
+                .find_map(|e| if let SimEvent::Battle(b) = e { Some(b) } else { None })
+                .unwrap();
+            att_lost += b.att_loss;
+            if b.conquered {
+                break;
+            }
+        }
+        let survivors = 6 - att_lost;
+        let expected_default = (survivors - 1).clamp(1, 9);
+        let pm = gs.pending_move.expect("human conquest must open pending_move");
+        assert_eq!(pm.from, 8);
+        assert_eq!(pm.to, 4);
+        assert_eq!(pm.moved_in, expected_default, "default must equal old automatic max");
+        assert_eq!(pm.max_move, expected_default);
+        assert_eq!(gs.islands[4].units, expected_default);
+        assert_eq!(gs.islands[8].units, 1);
+        assert_eq!(
+            pm.plus_block(survivors, gs.capacity(4)).as_deref(),
+            Some("At least 1 must stay")
+        );
+
+        // Other actions are blocked until confirmed
+        assert_eq!(
+            gs.apply(Action::NextPhase),
+            Err("Confirm troop move-in first")
+        );
+
+        // Out-of-bounds rejected
+        assert_eq!(gs.apply(Action::SetMoveIn(0)), Err("At least 1 must move in"));
+        assert_eq!(
+            gs.apply(Action::SetMoveIn(survivors)),
+            Err("At least 1 must stay")
+        );
+
+        // Reversible adjustments: decrease -> min -> increase -> decrease again -> mid-step save/resume
+        gs.apply(Action::SetMoveIn(1)).unwrap();
+        assert_eq!(gs.islands[4].units, 1);
+        assert_eq!(gs.islands[8].units, survivors - 1);
+        assert_eq!(
+            gs.pending_move.unwrap().minus_block(),
+            Some("At least 1 must move in")
+        );
+
+        if expected_default >= 3 {
+            gs.apply(Action::SetMoveIn(3)).unwrap();
+            assert_eq!(gs.islands[4].units, 3);
+            assert_eq!(gs.islands[8].units, survivors - 3);
+
+            gs.apply(Action::SetMoveIn(2)).unwrap();
+            assert_eq!(gs.islands[4].units, 2);
+            assert_eq!(gs.islands[8].units, survivors - 2);
+        }
+
+        // Save/resume mid-step preserves pending_move and island unit split
+        let saved = gs.serialize();
+        let mut resumed = GameState::deserialize(&saved).expect("deserialize mid-move-in");
+        assert_eq!(resumed, gs);
+        assert_eq!(resumed.pending_move, gs.pending_move);
+
+        // Confirm finalises without changing the chosen split
+        let chosen = resumed.pending_move.unwrap().moved_in;
+        resumed.apply(Action::ConfirmMoveIn).unwrap();
+        assert!(resumed.pending_move.is_none());
+        assert_eq!(resumed.islands[4].units, chosen);
+        assert_eq!(resumed.islands[8].units, survivors - chosen);
+
+        // Case 2: Capacity-limited conquest onto Skerry (cap 4) with 8 attackers -> plus_block reports Island full (cap 4)
+        resumed.islands[8].units = 8;
+        resumed.islands[12] = IslandState {
+            owner: None,
+            units: 1,
+        };
+        loop {
+            let evs = resumed.apply(Action::Attack { from: 8, to: 12 }).unwrap();
+            let b = evs
+                .into_iter()
+                .find_map(|e| if let SimEvent::Battle(b) = e { Some(b) } else { None })
+                .unwrap();
+            if b.conquered {
+                break;
+            }
+        }
+        let pm2 = resumed.pending_move.expect("pending_move on skerry");
+        let tot2 = resumed.islands[8].units + resumed.islands[12].units;
+        assert_eq!(pm2.moved_in, 4);
+        assert_eq!(pm2.max_move, 4);
+        assert_eq!(
+            pm2.plus_block(tot2, resumed.capacity(12)).as_deref(),
+            Some("Island full (cap 4)")
+        );
+        assert_eq!(resumed.apply(Action::SetMoveIn(5)), Err("Island full"));
+        resumed.apply(Action::ConfirmMoveIn).unwrap();
     }
 }

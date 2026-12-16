@@ -161,6 +161,9 @@ pub fn next_ai_action(
     if gs.outcome.is_some() {
         return Action::NextPhase;
     }
+    if gs.pending_move.is_some() {
+        return Action::ConfirmMoveIn;
+    }
     let prof = profile(difficulty);
     let pid = gs.current as u8;
     let p = &gs.players[gs.current];
@@ -573,7 +576,7 @@ pub fn play_full_ai_turn(
     while gs.outcome.is_none()
         && gs.current == start_player
         && gs.round == start_round
-        && safety < 120
+        && safety < 180
     {
         let act = next_ai_action(gs, difficulty, &mut budget);
         match gs.apply(act) {

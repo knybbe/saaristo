@@ -1,6 +1,6 @@
 [package]
 name = "saaristo"
-version = "0.2.1"
+version = "0.2.2"
 edition = "2021"
 description = "Saaristo — Risk meets M.U.L.E. in the Finnish archipelago."
 license-file = "LICENSE"

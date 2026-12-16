@@ -1,6 +1,7 @@
-//! Screen-space UI primitives, Nordic summer/white-night theme tokens,
-//! WCAG contrast utilities, >= 14 CSS-px enforced text, and vector icons.
+//! Screen-space UI primitives, embedded antialiased sans-serif typography,
+//! Nordic summer/white-night theme tokens, WCAG contrast utilities, and vector pictograms.
 
+use std::borrow::Cow;
 use std::cell::Cell;
 
 use macroquad::prelude::*;
@@ -10,6 +11,8 @@ use crate::sim::PriceTrend;
 
 #[allow(dead_code)]
 pub const GLYPHS: &str = VALID_GLYPHS;
+
+const UI_FONT_REGULAR: &[u8] = include_bytes!("fonts/ui-regular.ttf");
 
 #[derive(Clone, Copy)]
 pub struct Theme {
@@ -66,7 +69,7 @@ impl Theme {
                 forest_floor: hex_rgba(0x2E432A, 1.0),
                 pine: hex_rgba(0x1A321E, 1.0),
                 cottage: hex_rgba(0x9E362B, 1.0),
-                label_plate: hex_rgba(0x0A1626, 0.92),
+                label_plate: hex_rgba(0x0A1626, 0.93),
                 panel: hex_rgba(0x0B1526, 0.985),
                 panel_alt: hex_rgba(0x122238, 0.99),
                 border: hex_rgba(0x6287AD, 1.0),
@@ -96,7 +99,7 @@ impl Theme {
                 forest_floor: hex_rgba(0x6E8F5A, 1.0),
                 pine: hex_rgba(0x2E5233, 1.0),
                 cottage: hex_rgba(0xA3372A, 1.0),
-                label_plate: hex_rgba(0xFFFFFF, 0.93),
+                label_plate: hex_rgba(0xFFFFFF, 0.94),
                 panel: hex_rgba(0xF9FCFF, 0.985),
                 panel_alt: hex_rgba(0xEAF2FA, 0.99),
                 border: hex_rgba(0x58738E, 1.0),
@@ -116,18 +119,34 @@ impl Theme {
         }
     }
 
+    /// Saturated, high-contrast seat colour used for shore bands, pennants, badges, and standings bars.
     pub fn player_color(&self, owner: Option<u8>) -> Color {
         match (owner, self.dark) {
-            (Some(0), true) => hex_rgba(0x5CAEFF, 1.0),  // You: Sky Ocean Blue
-            (Some(0), false) => hex_rgba(0x144CC0, 1.0), // You: Deep Ocean Blue
-            (Some(1), true) => hex_rgba(0xFF7D75, 1.0),  // Kari: Warm Coral Red
-            (Some(1), false) => hex_rgba(0xB81D1D, 1.0), // Kari: Falu Brick Red
-            (Some(2), true) => hex_rgba(0xF6B22B, 1.0),  // Signe: Ochre Gold
-            (Some(2), false) => hex_rgba(0x995000, 1.0), // Signe: Deep Amber
-            (Some(3), true) => hex_rgba(0xC996FF, 1.0),  // Olof: Nordic Lavender
-            (Some(3), false) => hex_rgba(0x7022B0, 1.0), // Olof: Nordic Plum
+            (Some(0), true) => hex_rgba(0x4DA8FF, 1.0),  // You: Vivid Cobalt Sky Blue
+            (Some(0), false) => hex_rgba(0x0057D9, 1.0), // You: Saturated Cobalt Blue
+            (Some(1), true) => hex_rgba(0xFF6E6A, 1.0),  // Kari: Vivid Coral Crimson
+            (Some(1), false) => hex_rgba(0xD4143A, 1.0), // Kari: Saturated Crimson Red
+            (Some(2), true) => hex_rgba(0xFFB824, 1.0),  // Signe: Vivid Golden Amber
+            (Some(2), false) => hex_rgba(0xA36600, 1.0), // Signe: Rich Amber-Ochre
+            (Some(3), true) => hex_rgba(0xD980FF, 1.0),  // Olof: Vivid Orchid Purple
+            (Some(3), false) => hex_rgba(0x8A18C8, 1.0), // Olof: Royal Magenta-Purple
             (_, true) => hex_rgba(0x9BA9BA, 1.0),        // Neutral Granite
             (_, false) => hex_rgba(0x4D5B6B, 1.0),       // Neutral Dark Granite
+        }
+    }
+
+    /// Semi-transparent saturated land tint (~44-48% alpha) making owned islands unmistakable at a glance.
+    pub fn player_tint(&self, owner: Option<u8>) -> Color {
+        match (owner, self.dark) {
+            (Some(0), true) => hex_rgba(0x2E94FF, 0.44),
+            (Some(0), false) => hex_rgba(0x1A75FF, 0.45),
+            (Some(1), true) => hex_rgba(0xFF4747, 0.44),
+            (Some(1), false) => hex_rgba(0xF2264B, 0.44),
+            (Some(2), true) => hex_rgba(0xFFB014, 0.44),
+            (Some(2), false) => hex_rgba(0xFFB000, 0.48),
+            (Some(3), true) => hex_rgba(0xC45EFF, 0.44),
+            (Some(3), false) => hex_rgba(0xAD3BFF, 0.45),
+            _ => Color::new(0.0, 0.0, 0.0, 0.0),
         }
     }
 
@@ -180,6 +199,33 @@ pub fn contrast_ratio(fg: Color, bg: Color) -> f32 {
     (hi + 0.05) / (lo + 0.05)
 }
 
+/// Perceptual OkLab Euclidean distance between two opaque sRGB colours.
+#[allow(dead_code)]
+pub fn oklab_distance(a: Color, b: Color) -> f32 {
+    fn lin(v: f32) -> f32 {
+        let v = v.clamp(0.0, 1.0);
+        if v <= 0.04045 {
+            v / 12.92
+        } else {
+            ((v + 0.055) / 1.055).powf(2.4)
+        }
+    }
+    fn to_oklab(c: Color) -> (f32, f32, f32) {
+        let (r, g, b) = (lin(c.r), lin(c.g), lin(c.b));
+        let l = (0.41222147 * r + 0.53633255 * g + 0.051445995 * b).cbrt();
+        let m = (0.2119035 * r + 0.6806995 * g + 0.10739696 * b).cbrt();
+        let s = (0.08830246 * r + 0.28171885 * g + 0.6299787 * b).cbrt();
+        (
+            0.21045426 * l + 0.7936178 * m - 0.004072047 * s,
+            1.9779985 * l - 2.4285922 * m + 0.4505937 * s,
+            0.025904037 * l + 0.78277177 * m - 0.80867577 * s,
+        )
+    }
+    let (l1, a1, b1) = to_oklab(a);
+    let (l2, a2, b2) = to_oklab(b);
+    ((l1 - l2).powi(2) + (a1 - a2).powi(2) + (b1 - b2).powi(2)).sqrt()
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum Align {
     Left,
@@ -210,14 +256,14 @@ pub struct Ui {
     pub dpi: f32,
     pub theme: Theme,
     pub p: Pointer,
+    font_reg: Option<Font>,
     warmed_dpi: f32,
     pub buttons: Vec<ButtonReg>,
+    hover_tips: Vec<(Rect, String)>,
     min_text_px: Cell<f32>,
 }
 
-const FONT_SIZES: [u16; 9] = [14, 15, 16, 18, 20, 24, 28, 32, 36];
-const DESKTOP_SNAPS: [u16; 9] = [14, 15, 16, 18, 20, 24, 28, 32, 36];
-const PROGGY_GLYPHS: &str = " !\"#$%&'()*+,-./0123456789:;<=>?@ABCDEFGHIJKLMNOPQRSTUVWXYZ[\\]^_`abcdefghijklmnopqrstuvwxyz{|}~äöåÄÖÅ·×";
+const FONT_SIZES: [u16; 7] = [14, 16, 18, 20, 24, 28, 36];
 
 impl Ui {
     pub const MIN_TEXT_PX: f32 = 14.0;
@@ -227,14 +273,17 @@ impl Ui {
             dpi: 1.0,
             theme: Theme::for_mode(true),
             p: Pointer::default(),
+            font_reg: None,
             warmed_dpi: -1.0,
             buttons: Vec::new(),
+            hover_tips: Vec::new(),
             min_text_px: Cell::new(f32::INFINITY),
         }
     }
 
     pub fn begin_frame(&mut self) {
         self.buttons.clear();
+        self.hover_tips.clear();
         self.min_text_px.set(f32::INFINITY);
     }
 
@@ -248,6 +297,14 @@ impl Ui {
     }
 
     pub fn warm_fonts(&mut self) {
+        if self.font_reg.is_none() {
+            let mut reg =
+                load_ttf_font_from_bytes(UI_FONT_REGULAR).expect("embedded UI regular font valid");
+            reg.set_filter(FilterMode::Linear);
+            set_default_font(reg.clone());
+            self.font_reg = Some(reg);
+        }
+
         let dpi = macroquad::miniquad::window::dpi_scale();
         if (dpi - self.warmed_dpi).abs() < 0.005 {
             return;
@@ -256,66 +313,52 @@ impl Ui {
         unsafe {
             get_internal_gl().flush();
         }
-        let chars: Vec<char> = PROGGY_GLYPHS.chars().collect();
-        let font = get_default_font();
-        for fs in FONT_SIZES {
-            let actual = (fs as f32 * dpi).ceil() as u16;
-            font.populate_font_cache(&chars, actual);
+        let chars: Vec<char> = VALID_GLYPHS.chars().collect();
+        if let Some(reg) = &self.font_reg {
+            for fs in FONT_SIZES {
+                let actual = (fs as f32 * dpi).ceil() as u16;
+                reg.populate_font_cache(&chars, actual);
+            }
+            draw_text_ex(
+                " ",
+                -9999.0,
+                -9999.0,
+                TextParams {
+                    font: Some(reg),
+                    font_size: FONT_SIZES[0],
+                    font_scale: 1.0,
+                    color: Color::new(0.0, 0.0, 0.0, 0.0),
+                    ..Default::default()
+                },
+            );
         }
-        draw_text_ex(
-            " ",
-            -9999.0,
-            -9999.0,
-            TextParams {
-                font_size: FONT_SIZES[0],
-                font_scale: 1.0,
-                color: Color::new(0.0, 0.0, 0.0, 0.0),
-                ..Default::default()
-            },
-        );
         unsafe {
             get_internal_gl().flush();
         }
     }
 
-    /// Map Unicode punctuation missing from ProggyClean (en-dash, minus, ellipsis, single chevrons)
-    /// to crisp pre-warmed Latin-1 equivalents so the canvas never renders `.notdef` boxes.
-    fn to_font_str(s: &str) -> std::borrow::Cow<'_, str> {
-        if s.chars().all(|c| PROGGY_GLYPHS.contains(c)) {
-            std::borrow::Cow::Borrowed(s)
+    /// Pass all pre-warmed `VALID_GLYPHS` (incl. Finnish diacritics and real typographic dashes/ellipsis)
+    /// straight through to the antialiased font; only replace unexpected out-of-set codepoints.
+    fn sanitize_str(s: &str) -> Cow<'_, str> {
+        if s.chars().all(|c| VALID_GLYPHS.contains(c)) {
+            Cow::Borrowed(s)
         } else {
-            let mut out = String::with_capacity(s.len() + 4);
+            let mut out = String::with_capacity(s.len());
             for c in s.chars() {
-                match c {
-                    '–' | '−' => out.push('-'),
-                    '…' => out.push_str(".."),
-                    '‹' => out.push('<'),
-                    '›' => out.push('>'),
-                    _ if PROGGY_GLYPHS.contains(c) => out.push(c),
-                    _ => out.push('?'),
+                if VALID_GLYPHS.contains(c) {
+                    out.push(c);
+                } else if c.is_whitespace() {
+                    out.push(' ');
+                } else {
+                    out.push('?');
                 }
             }
-            std::borrow::Cow::Owned(out)
+            Cow::Owned(out)
         }
     }
 
     fn font_px(&self, size: f32) -> (u16, f32) {
         let want = size.max(Self::MIN_TEXT_PX);
-        if self.dpi <= 1.25 {
-            // On 1x DPI desktop, snap >= 15.5 to >= 16px crisp integer bitmap stems, while still supporting 14/15.
-            let min_snap = if want >= 15.5 { 16 } else { 14 };
-            let fs = DESKTOP_SNAPS
-                .into_iter()
-                .filter(|&s| s >= min_snap)
-                .min_by(|&a, &b| {
-                    (a as f32 - want)
-                        .abs()
-                        .partial_cmp(&(b as f32 - want).abs())
-                        .unwrap()
-                })
-                .unwrap_or(16);
-            return (fs, 1.0);
-        }
         let fs = FONT_SIZES
             .into_iter()
             .min_by(|&a, &b| {
@@ -328,24 +371,38 @@ impl Ui {
         (fs, want / fs as f32)
     }
 
-    fn use_integer_1x(&self, scale: f32) -> bool {
-        (self.dpi - 1.0).abs() < 0.05 && (scale - 1.0).abs() < 0.01
+    fn bold_shift(size: f32, bold: bool) -> f32 {
+        if bold {
+            (size * 0.036).clamp(0.5, 0.95)
+        } else {
+            0.0
+        }
     }
 
-    fn char_adv_1x(fs: u16) -> f32 {
-        measure_text("A", None, fs, 1.0).width.round().max(5.0)
+    fn snap_px(&self, v: f32) -> f32 {
+        let d = self.dpi.max(1.0);
+        (v * d).round() / d
+    }
+
+    fn text_size_weight(&self, s: &str, size: f32, bold: bool) -> Vec2 {
+        let size = size.max(Self::MIN_TEXT_PX);
+        let s = Self::sanitize_str(s);
+        let (fs, scale) = self.font_px(size);
+        let d = measure_text(s.as_ref(), self.font_reg.as_ref(), fs, scale);
+        let extra = if s.is_empty() {
+            0.0
+        } else {
+            Self::bold_shift(size, bold)
+        };
+        vec2(d.width + extra, size)
     }
 
     pub fn text_size(&self, s: &str, size: f32) -> Vec2 {
-        let size = size.max(Self::MIN_TEXT_PX);
-        let s = Self::to_font_str(s);
-        let (fs, scale) = self.font_px(size);
-        if self.use_integer_1x(scale) {
-            let w = s.chars().count() as f32 * Self::char_adv_1x(fs);
-            return vec2(w, fs as f32);
-        }
-        let d = measure_text(s.as_ref(), None, fs, scale);
-        vec2(d.width, size)
+        self.text_size_weight(s, size, false)
+    }
+
+    pub fn text_size_bold(&self, s: &str, size: f32) -> Vec2 {
+        self.text_size_weight(s, size, true)
     }
 
     /// Truncate `s` with `…` so its measured width is `<= max_w`.
@@ -376,17 +433,31 @@ impl Ui {
         format!("{}…", prefix.trim_end())
     }
 
-    pub fn ellipsize(&self, s: &str, size: f32, max_w: f32) -> String {
+    pub fn ellipsize_weight(&self, s: &str, size: f32, max_w: f32, bold: bool) -> String {
         let size = size.max(Self::MIN_TEXT_PX);
-        Self::ellipsize_with(s, max_w, &|t| self.text_size(t, size).x)
+        Self::ellipsize_with(s, max_w, &|t| self.text_size_weight(t, size, bold).x)
     }
 
-    /// Draw crisp text vertically centered on `cy`. Clamps size to `>= 14.0` CSS px.
-    pub fn text(&self, s: &str, x: f32, cy: f32, size: f32, color: Color, align: Align) {
+    #[allow(dead_code)]
+    pub fn ellipsize(&self, s: &str, size: f32, max_w: f32) -> String {
+        self.ellipsize_weight(s, size, max_w, false)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn draw_text_weight(
+        &self,
+        s: &str,
+        x: f32,
+        cy: f32,
+        size: f32,
+        color: Color,
+        align: Align,
+        bold: bool,
+    ) {
         let eff_size = size.max(Self::MIN_TEXT_PX);
-        let s = Self::to_font_str(s);
+        let s = Self::sanitize_str(s);
         let s = s.as_ref();
-        if s.trim().is_empty() && s.is_empty() {
+        if s.is_empty() {
             return;
         }
         if !s.trim().is_empty() {
@@ -394,50 +465,68 @@ impl Ui {
                 .set(self.min_text_px.get().min(eff_size));
         }
         let (fs, scale) = self.font_px(eff_size);
-        let d = measure_text(s, None, fs, scale);
-        if self.use_integer_1x(scale) {
-            let adv = Self::char_adv_1x(fs);
-            let w = s.chars().count() as f32 * adv;
-            let dx = match align {
-                Align::Left => x,
-                Align::Center => x - w / 2.0,
-                Align::Right => x - w,
-            }
-            .round();
-            let dy = (cy - d.height / 2.0 + d.offset_y).round();
-            let params = TextParams {
-                font_size: fs,
-                font_scale: 1.0,
-                color,
-                ..Default::default()
-            };
-            let boost = fs != 16 && fs != 32;
-            let mut buf = [0u8; 4];
-            for (i, ch) in s.chars().enumerate() {
-                if ch != ' ' {
-                    let cs: &str = ch.encode_utf8(&mut buf);
-                    let cx = dx + i as f32 * adv;
-                    draw_text_ex(cs, cx, dy, params.clone());
-                    if boost {
-                        draw_text_ex(cs, cx, dy, params.clone());
-                    }
-                }
-            }
-            return;
-        }
+        let font_opt = self.font_reg.as_ref();
+        let d = measure_text(s, font_opt, fs, scale);
+        let cap = measure_text("H", font_opt, fs, scale);
+        let shift = Self::bold_shift(eff_size, bold);
+        let total_w = d.width + shift;
         let dx = match align {
             Align::Left => x,
-            Align::Center => x - d.width / 2.0,
-            Align::Right => x - d.width,
+            Align::Center => x - total_w * 0.5,
+            Align::Right => x - total_w,
         };
-        let dy = cy - d.height / 2.0 + d.offset_y;
+        let x0 = self.snap_px(dx);
+        let y0 = self.snap_px(cy + cap.offset_y - cap.height * 0.5);
         let params = TextParams {
+            font: font_opt,
             font_size: fs,
             font_scale: scale,
             color,
             ..Default::default()
         };
-        draw_text_ex(s, dx.round(), dy.round(), params);
+        draw_text_ex(s, x0, y0, params.clone());
+        if bold {
+            draw_text_ex(s, x0 + shift, y0, params);
+        }
+    }
+
+    /// Draw crisp antialiased text vertically centered on `cy`. Clamps size to `>= 14.0` CSS px.
+    pub fn text(&self, s: &str, x: f32, cy: f32, size: f32, color: Color, align: Align) {
+        self.draw_text_weight(s, x, cy, size, color, align, false);
+    }
+
+    /// Draw bold antialiased text vertically centered on `cy`. Clamps size to `>= 14.0` CSS px.
+    pub fn text_bold(&self, s: &str, x: f32, cy: f32, size: f32, color: Color, align: Align) {
+        self.draw_text_weight(s, x, cy, size, color, align, true);
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn text_fit_weight(
+        &self,
+        s: &str,
+        x: f32,
+        cy: f32,
+        max_size: f32,
+        max_w: f32,
+        color: Color,
+        align: Align,
+        bold: bool,
+    ) {
+        let cap = max_size.max(Self::MIN_TEXT_PX);
+        let mut size = cap;
+        for _ in 0..3 {
+            let w = self.text_size_weight(s, size, bold).x;
+            if w <= max_w || w <= 1.0 || size <= Self::MIN_TEXT_PX {
+                break;
+            }
+            size = (size * (max_w / w) - 0.3).max(Self::MIN_TEXT_PX);
+        }
+        if self.text_size_weight(s, size, bold).x > max_w {
+            let trunc = self.ellipsize_weight(s, Self::MIN_TEXT_PX, max_w, bold);
+            self.draw_text_weight(&trunc, x, cy, Self::MIN_TEXT_PX, color, align, bold);
+        } else {
+            self.draw_text_weight(s, x, cy, size, color, align, bold);
+        }
     }
 
     /// Fit text within `max_w` without ever shrinking below `MIN_TEXT_PX` (14.0); truncates with `…` if needed.
@@ -452,38 +541,22 @@ impl Ui {
         color: Color,
         align: Align,
     ) {
-        let cap = max_size.max(Self::MIN_TEXT_PX);
-        if self.dpi <= 1.25 {
-            for &cand in &[36.0f32, 32.0, 28.0, 24.0, 20.0, 18.0, 16.0, 15.0, 14.0] {
-                if cand <= cap + 0.5 && self.text_size(s, cand).x <= max_w {
-                    self.text(s, x, cy, cand, color, align);
-                    return;
-                }
-            }
-            let min_desk: f32 = if cap >= 15.5 { 16.0 } else { 14.0 };
-            if self.text_size(s, 14.0).x <= max_w {
-                self.text(s, x, cy, 14.0, color, align);
-            } else {
-                let trunc = self.ellipsize(s, min_desk.min(14.0), max_w);
-                self.text(&trunc, x, cy, 14.0, color, align);
-            }
-            return;
-        }
+        self.text_fit_weight(s, x, cy, max_size, max_w, color, align, false);
+    }
 
-        let mut size = cap;
-        for _ in 0..3 {
-            let w = self.text_size(s, size).x;
-            if w <= max_w || w <= 1.0 || size <= Self::MIN_TEXT_PX {
-                break;
-            }
-            size = (size * (max_w / w) - 0.3).max(Self::MIN_TEXT_PX);
-        }
-        if self.text_size(s, size).x > max_w {
-            let trunc = self.ellipsize(s, Self::MIN_TEXT_PX, max_w);
-            self.text(&trunc, x, cy, Self::MIN_TEXT_PX, color, align);
-        } else {
-            self.text(s, x, cy, size, color, align);
-        }
+    /// Fit bold text within `max_w` without ever shrinking below `MIN_TEXT_PX` (14.0).
+    #[allow(clippy::too_many_arguments)]
+    pub fn text_fit_bold(
+        &self,
+        s: &str,
+        x: f32,
+        cy: f32,
+        max_size: f32,
+        max_w: f32,
+        color: Color,
+        align: Align,
+    ) {
+        self.text_fit_weight(s, x, cy, max_size, max_w, color, align, true);
     }
 
     /// Word-wrapped left-aligned text (`>= 14 px`), returning the y center after the last line.
@@ -535,6 +608,79 @@ impl Ui {
         top_cy + lines.len() as f32 * line_h
     }
 
+    pub fn add_hover_tip(&mut self, r: Rect, label: impl Into<String>) {
+        self.hover_tips.push((r, label.into()));
+    }
+
+    /// Draw a resource pictogram paired with `label` (e.g. `"4"` or `"+2 Tar"`), registering an optional hover tooltip.
+    /// Returns the total horizontal width drawn.
+    #[allow(clippy::too_many_arguments)]
+    pub fn good_pair(
+        &mut self,
+        good: Good,
+        label: &str,
+        x: f32,
+        cy: f32,
+        font_sz: f32,
+        icon_r: f32,
+        color: Color,
+        bold: bool,
+        tip: Option<String>,
+    ) -> f32 {
+        let font_sz = font_sz.max(Self::MIN_TEXT_PX);
+        draw_good_icon(good, x + icon_r, cy, icon_r, self.theme.dark);
+        let tx = x + icon_r * 2.0 + 3.0;
+        let tw = if bold {
+            self.text_bold(label, tx, cy, font_sz, color, Align::Left);
+            self.text_size_bold(label, font_sz).x
+        } else {
+            self.text(label, tx, cy, font_sz, color, Align::Left);
+            self.text_size(label, font_sz).x
+        };
+        let total_w = icon_r * 2.0 + 3.0 + tw;
+        if let Some(t) = tip {
+            let hr = Rect::new(x - 2.0, cy - icon_r - 4.0, total_w + 4.0, icon_r * 2.0 + 8.0);
+            self.hover_tips.push((hr, t));
+        }
+        total_w
+    }
+
+    /// Render any active desktop mouse-hover tooltip on top of HUD/dock controls.
+    pub fn draw_hover_tips(&self, allow: bool) {
+        if !allow || self.p.down {
+            return;
+        }
+        let Some((hr, txt)) = self
+            .hover_tips
+            .iter()
+            .rev()
+            .find(|(r, _)| r.contains(self.p.pos))
+        else {
+            return;
+        };
+        let sz = 14.0;
+        let tw = self.text_size_bold(txt, sz).x + 14.0;
+        let th = 24.0;
+        let sw = screen_width();
+        let sh = screen_height();
+        let tx = (hr.center().x - tw * 0.5).clamp(6.0, (sw - tw - 6.0).max(6.0));
+        let ty = if hr.bottom() + 6.0 + th <= sh - 4.0 {
+            hr.bottom() + 6.0
+        } else {
+            (hr.y - th - 6.0).max(4.0)
+        };
+        let tr = Rect::new(tx.round(), ty.round(), tw.round(), th);
+        self.plate(tr, self.theme.panel, Some(self.theme.accent));
+        self.text_bold(
+            txt,
+            tr.x + tr.w * 0.5,
+            tr.y + tr.h * 0.5,
+            sz,
+            self.theme.ink,
+            Align::Center,
+        );
+    }
+
     pub fn panel(&self, r: Rect) {
         draw_rectangle(r.x, r.y, r.w, r.h, self.theme.panel);
         draw_rectangle_lines(r.x, r.y, r.w, r.h, 2.0, self.theme.border);
@@ -556,6 +702,81 @@ impl Ui {
         draw_circle(r.right() - rad, r.bottom() - rad, rad, fill);
         if let Some(edge) = outline {
             draw_rectangle_lines(r.x, r.y, r.w, r.h, 1.0, edge);
+        }
+    }
+
+    /// Owner-distinct unit badge plate with per-seat secondary shape cues for colour-blind players.
+    pub fn seat_badge_plate(&self, r: Rect, owner: Option<u8>, fill: Color, halo: Color) {
+        match owner {
+            Some(0) => {
+                // You (Y): Full rounded capsule pill + crisp inner border
+                let rad = (r.h * 0.48).min(r.w * 0.45);
+                draw_rectangle(
+                    r.x + rad - 1.0,
+                    r.y - 1.0,
+                    (r.w - rad * 2.0 + 2.0).max(0.0),
+                    r.h + 2.0,
+                    halo,
+                );
+                draw_circle(r.x + rad, r.y + r.h * 0.5, rad + 1.0, halo);
+                draw_circle(r.right() - rad, r.y + r.h * 0.5, rad + 1.0, halo);
+
+                draw_rectangle(r.x + rad, r.y, (r.w - rad * 2.0).max(0.0), r.h, fill);
+                draw_circle(r.x + rad, r.y + r.h * 0.5, rad, fill);
+                draw_circle(r.right() - rad, r.y + r.h * 0.5, rad, fill);
+            }
+            Some(1) => {
+                // Kari (K): Chamfered octagonal tag
+                let c = (r.h * 0.28).clamp(3.0, 5.5);
+                let draw_oct = | pad: f32, col: Color | {
+                    let x0 = r.x - pad;
+                    let y0 = r.y - pad;
+                    let x1 = r.right() + pad;
+                    let y1 = r.bottom() + pad;
+                    let cc = c + pad * 0.4;
+                    draw_rectangle(x0 + cc, y0, (x1 - x0 - cc * 2.0).max(0.0), y1 - y0, col);
+                    draw_rectangle(x0, y0 + cc, x1 - x0, (y1 - y0 - cc * 2.0).max(0.0), col);
+                    draw_triangle(vec2(x0, y0 + cc), vec2(x0 + cc, y0), vec2(x0 + cc, y0 + cc), col);
+                    draw_triangle(vec2(x1 - cc, y0), vec2(x1, y0 + cc), vec2(x1 - cc, y0 + cc), col);
+                    draw_triangle(vec2(x0, y1 - cc), vec2(x0 + cc, y1), vec2(x0 + cc, y1 - cc), col);
+                    draw_triangle(vec2(x1 - cc, y1), vec2(x1, y1 - cc), vec2(x1 - cc, y1 - cc), col);
+                };
+                draw_oct(1.2, halo);
+                draw_oct(0.0, fill);
+            }
+            Some(2) => {
+                // Signe (S): Rounded shield plate with top & bottom accent rule
+                self.plate(
+                    Rect::new(r.x - 1.0, r.y - 1.0, r.w + 2.0, r.h + 2.0),
+                    halo,
+                    None,
+                );
+                self.plate(r, fill, None);
+                let bi = self.theme.player_badge_ink(owner);
+                let pip = Color::new(bi.r, bi.g, bi.b, 0.55);
+                draw_line(r.x + 3.0, r.y + 1.5, r.right() - 3.0, r.y + 1.5, 1.4, pip);
+                draw_line(
+                    r.x + 3.0,
+                    r.bottom() - 1.5,
+                    r.right() - 3.0,
+                    r.bottom() - 1.5,
+                    1.4,
+                    pip,
+                );
+            }
+            Some(3) => {
+                // Olof (O): Squared plate with bold vertical side-bars
+                draw_rectangle(r.x - 1.2, r.y - 1.2, r.w + 2.4, r.h + 2.4, halo);
+                draw_rectangle(r.x, r.y, r.w, r.h, fill);
+                let bi = self.theme.player_badge_ink(owner);
+                let bar = Color::new(bi.r, bi.g, bi.b, 0.55);
+                draw_rectangle(r.x + 1.2, r.y + 2.0, 2.2, (r.h - 4.0).max(2.0), bar);
+                draw_rectangle(r.right() - 3.4, r.y + 2.0, 2.2, (r.h - 4.0).max(2.0), bar);
+            }
+            _ => {
+                // Neutral (·): Muted stone rectangle with crisp 1px border
+                self.plate(r, fill, Some(halo));
+            }
         }
     }
 
@@ -606,7 +827,7 @@ impl Ui {
                 self.theme.accent.r,
                 self.theme.accent.g,
                 self.theme.accent.b,
-                if self.theme.dark { 0.30 } else { 0.20 },
+                if self.theme.dark { 0.32 } else { 0.22 },
             )
         } else if active || (hot && !self.p.down) {
             self.theme.btn_hot
@@ -663,8 +884,8 @@ impl Ui {
         } else {
             self.theme.ink_dim
         };
-        let size = (r.h * 0.40).clamp(Self::MIN_TEXT_PX, 19.0);
-        self.text_fit(
+        let size = (r.h * 0.39).clamp(Self::MIN_TEXT_PX, 18.0);
+        self.text_fit_bold(
             label,
             r.x + r.w / 2.0,
             r.y + r.h / 2.0,
@@ -694,15 +915,11 @@ impl Ui {
         };
         let col2 = self.theme.ink_dim;
         let max_w = (r.w - 8.0).max(16.0);
-        let sz = if self.dpi <= 1.25 && r.h >= 50.0 {
-            16.0
-        } else {
-            14.0
-        };
-        self.text_fit(
+        let sz = if r.h >= 50.0 { 15.0 } else { 14.0 };
+        self.text_fit_bold(
             line1,
             r.x + r.w * 0.5,
-            r.y + r.h * 0.32,
+            r.y + r.h * 0.31,
             sz,
             max_w,
             col1,
@@ -711,7 +928,7 @@ impl Ui {
         self.text_fit(
             line2,
             r.x + r.w * 0.5,
-            r.y + r.h * 0.70,
+            r.y + r.h * 0.72,
             14.0,
             max_w,
             col2,
@@ -727,8 +944,8 @@ impl Ui {
         } else {
             self.theme.ink_dim
         };
-        let size = (r.h * 0.39).clamp(Self::MIN_TEXT_PX, 18.0);
-        self.text_fit(
+        let size = (r.h * 0.38).clamp(Self::MIN_TEXT_PX, 17.0);
+        self.text_fit_weight(
             label,
             r.x + r.w / 2.0,
             r.y + r.h / 2.0,
@@ -736,6 +953,7 @@ impl Ui {
             (r.w - 8.0).max(16.0),
             col,
             Align::Center,
+            pressed,
         );
         clicked
     }
@@ -747,8 +965,8 @@ impl Ui {
         } else {
             self.theme.ink_dim
         };
-        let size = (r.h * 0.42).clamp(Self::MIN_TEXT_PX, 20.0);
-        self.text_fit(
+        let size = (r.h * 0.41).clamp(Self::MIN_TEXT_PX, 19.0);
+        self.text_fit_bold(
             label,
             r.x + r.w / 2.0,
             r.y + r.h / 2.0,
@@ -762,9 +980,9 @@ impl Ui {
 
     pub fn pill(&self, label: &str, x: f32, cy: f32, size: f32, align: Align) -> Rect {
         let size = size.max(Self::MIN_TEXT_PX);
-        let tw = self.text_size(label, size).x;
+        let tw = self.text_size_bold(label, size).x;
         let px = size * 0.55;
-        let h = (size * 1.45).round();
+        let h = (size * 1.48).round();
         let w = (tw + px * 2.0).round();
         let rx = match align {
             Align::Left => x,
@@ -777,7 +995,7 @@ impl Ui {
         draw_circle(rx + rad, ry + rad, rad, self.theme.accent);
         draw_circle(rx + w - rad, ry + rad, rad, self.theme.accent);
         draw_rectangle(rx + rad, ry, mid_w, h, self.theme.accent);
-        self.text(
+        self.text_bold(
             label,
             rx + w / 2.0,
             cy,
@@ -819,71 +1037,148 @@ pub fn focus_ring(r: Rect, dark: bool) {
     draw_rectangle_lines(r.x - o, r.y - o, r.w + o * 2.0, r.h + o * 2.0, 3.0, ring);
 }
 
-/// Resource icon (Tar barrel, Fish silhouette, Timber pine tree).
+/// Procedural resource pictogram (`r` = half-size, e.g. `8.0..9.5` -> `16..19` CSS px):
+/// - `Tar`: bulging dark-brown/charcoal tar barrel with curved sides, lid, and metal hoops.
+/// - `Fish`: sleek blue fish silhouette with forked V-tail, dorsal fin, and eye.
+/// - `Timber`: three-tier green Nordic spruce/pine with brown log trunk.
 pub fn draw_good_icon(good: Good, cx: f32, cy: f32, r: f32, dark: bool) {
+    let center = vec2(cx, cy);
     match good {
         Good::Tar => {
-            let fill = if dark {
-                Color::new(0.86, 0.62, 0.28, 1.0)
+            let rim = if dark {
+                hex_rgba(0xE8BA78, 0.90)
             } else {
-                Color::new(0.45, 0.28, 0.10, 1.0)
+                hex_rgba(0x160C05, 0.95)
             };
+            let body = if dark {
+                hex_rgba(0x4A2C14, 1.0)
+            } else {
+                hex_rgba(0x2E1A0C, 1.0)
+            };
+            let tar_top = hex_rgba(0x120A05, 1.0);
             let hoop = if dark {
-                Color::new(0.25, 0.16, 0.06, 1.0)
+                hex_rgba(0xF6C768, 1.0)
             } else {
-                Color::new(0.92, 0.78, 0.55, 1.0)
+                hex_rgba(0xE5A93C, 1.0)
             };
-            draw_rectangle(cx - r * 0.65, cy - r * 0.78, r * 1.3, r * 1.56, fill);
+
+            // 8-vertex bulging barrel polygon
+            let mk_pts = |pad: f32| -> [Vec2; 8] {
+                let wt = r * 0.54 + pad;
+                let wm = r * 0.78 + pad;
+                let ht = r * 0.88 + pad;
+                let hm = r * 0.36 + pad * 0.3;
+                [
+                    vec2(cx - wt, cy - ht),
+                    vec2(cx + wt, cy - ht),
+                    vec2(cx + wm, cy - hm),
+                    vec2(cx + wm, cy + hm),
+                    vec2(cx + wt, cy + ht),
+                    vec2(cx - wt, cy + ht),
+                    vec2(cx - wm, cy + hm),
+                    vec2(cx - wm, cy - hm),
+                ]
+            };
+            let outer = mk_pts(0.9);
+            for i in 0..8 {
+                draw_triangle(center, outer[i], outer[(i + 1) % 8], rim);
+            }
+            let inner = mk_pts(0.0);
+            for i in 0..8 {
+                draw_triangle(center, inner[i], inner[(i + 1) % 8], body);
+            }
+            // Dark tar lid sheen + vertical stave groove
+            draw_rectangle(cx - r * 0.44, cy - r * 0.82, r * 0.88, r * 0.22, tar_top);
             draw_line(
-                cx - r * 0.68,
-                cy - r * 0.32,
-                cx + r * 0.68,
-                cy - r * 0.32,
-                1.8,
-                hoop,
+                cx,
+                cy - r * 0.60,
+                cx,
+                cy + r * 0.82,
+                1.1,
+                Color::new(0.06, 0.03, 0.01, 0.65),
             );
-            draw_line(
-                cx - r * 0.68,
-                cy + r * 0.32,
-                cx + r * 0.68,
-                cy + r * 0.32,
-                1.8,
-                hoop,
-            );
+            // Two bright barrel hoops across the bilge
+            let hw = r * 0.77;
+            let hy = r * 0.34;
+            draw_line(cx - hw, cy - hy, cx + hw, cy - hy, 2.0, hoop);
+            draw_line(cx - hw, cy + hy, cx + hw, cy + hy, 2.0, hoop);
         }
         Good::Fish => {
             let col = if dark {
-                Color::new(0.38, 0.80, 0.98, 1.0)
+                hex_rgba(0x4CC4FF, 1.0)
             } else {
-                Color::new(0.08, 0.44, 0.72, 1.0)
+                hex_rgba(0x0A64C4, 1.0)
             };
-            draw_poly(cx - r * 0.12, cy, 8, r * 0.68, 0.0, col);
+            let eye = if dark {
+                hex_rgba(0x071320, 1.0)
+            } else {
+                hex_rgba(0xFFFFFF, 1.0)
+            };
+            // Sleek almond fish body facing left
+            let bc = vec2(cx - r * 0.20, cy);
+            let body_pts = [
+                vec2(cx - r * 0.98, cy),
+                vec2(cx - r * 0.56, cy - r * 0.44),
+                vec2(cx - r * 0.10, cy - r * 0.56),
+                vec2(cx + r * 0.36, cy - r * 0.20),
+                vec2(cx + r * 0.36, cy + r * 0.20),
+                vec2(cx - r * 0.10, cy + r * 0.56),
+                vec2(cx - r * 0.56, cy + r * 0.44),
+            ];
+            for i in 0..body_pts.len() {
+                draw_triangle(bc, body_pts[i], body_pts[(i + 1) % body_pts.len()], col);
+            }
+            // Dorsal fin
             draw_triangle(
-                vec2(cx + r * 0.32, cy),
-                vec2(cx + r * 0.88, cy - r * 0.55),
-                vec2(cx + r * 0.88, cy + r * 0.55),
+                vec2(cx - r * 0.20, cy - r * 0.48),
+                vec2(cx + r * 0.06, cy - r * 0.82),
+                vec2(cx + r * 0.18, cy - r * 0.36),
                 col,
             );
+            // Forked V-tail fin (two lobes leaving a clear V notch)
+            let tail_root = vec2(cx + r * 0.28, cy);
+            let notch = vec2(cx + r * 0.66, cy);
+            draw_triangle(tail_root, vec2(cx + r * 0.98, cy - r * 0.64), notch, col);
+            draw_triangle(tail_root, notch, vec2(cx + r * 0.98, cy + r * 0.64), col);
+            // Eye dot
+            draw_circle(cx - r * 0.56, cy - r * 0.08, (r * 0.15).max(1.2), eye);
         }
         Good::Timber => {
             let pine = if dark {
-                Color::new(0.28, 0.82, 0.50, 1.0)
+                hex_rgba(0x36D96E, 1.0)
             } else {
-                Color::new(0.12, 0.50, 0.26, 1.0)
+                hex_rgba(0x136A32, 1.0)
             };
-            let trunk = Color::new(0.48, 0.32, 0.18, 1.0);
-            draw_rectangle(cx - r * 0.18, cy + r * 0.32, r * 0.36, r * 0.55, trunk);
+            let pine_top = if dark {
+                hex_rgba(0x56E888, 1.0)
+            } else {
+                hex_rgba(0x1B803F, 1.0)
+            };
+            let trunk = if dark {
+                hex_rgba(0xB5794A, 1.0)
+            } else {
+                hex_rgba(0x6E4323, 1.0)
+            };
+            // Brown log trunk
+            draw_rectangle(cx - r * 0.20, cy + r * 0.44, r * 0.40, r * 0.52, trunk);
+            // Three layered evergreen tiers
             draw_triangle(
-                vec2(cx, cy - r * 0.95),
-                vec2(cx - r * 0.78, cy + r * 0.08),
-                vec2(cx + r * 0.78, cy + r * 0.08),
+                vec2(cx, cy - r * 0.18),
+                vec2(cx - r * 0.92, cy + r * 0.52),
+                vec2(cx + r * 0.92, cy + r * 0.52),
                 pine,
             );
             draw_triangle(
-                vec2(cx, cy - r * 0.42),
-                vec2(cx - r * 0.88, cy + r * 0.45),
-                vec2(cx + r * 0.88, cy + r * 0.45),
+                vec2(cx, cy - r * 0.60),
+                vec2(cx - r * 0.76, cy + r * 0.12),
+                vec2(cx + r * 0.76, cy + r * 0.12),
                 pine,
+            );
+            draw_triangle(
+                vec2(cx, cy - r * 0.98),
+                vec2(cx - r * 0.56, cy - r * 0.28),
+                vec2(cx + r * 0.56, cy - r * 0.28),
+                pine_top,
             );
         }
     }
@@ -891,10 +1186,8 @@ pub fn draw_good_icon(good: Good, cx: f32, cy: f32, r: f32, dark: bool) {
 
 /// Vector crossed-swords icon for Attack lanes and Conquer dock hints.
 pub fn draw_swords_icon(cx: f32, cy: f32, r: f32, col: Color) {
-    // Two crossed diagonal blades + perpendicular crossguards
     draw_line(cx - r * 0.8, cy + r * 0.8, cx + r * 0.85, cy - r * 0.85, 2.2, col);
     draw_line(cx + r * 0.8, cy + r * 0.8, cx - r * 0.85, cy - r * 0.85, 2.2, col);
-    // Crossguards near lower-left and lower-right hilts
     draw_line(cx - r * 0.72, cy + r * 0.18, cx - r * 0.18, cy + r * 0.72, 2.0, col);
     draw_line(cx + r * 0.72, cy + r * 0.18, cx + r * 0.18, cy + r * 0.72, 2.0, col);
 }
@@ -910,7 +1203,14 @@ pub fn draw_arrow_icon(cx: f32, cy: f32, dir: Vec2, r: f32, col: Color) {
     let p = vec2(-d.y, d.x);
     let tail = vec2(cx, cy) - d * (r * 0.85);
     let head = vec2(cx, cy) + d * (r * 0.85);
-    draw_line(tail.x, tail.y, head.x - d.x * (r * 0.35), head.y - d.y * (r * 0.35), 2.3, col);
+    draw_line(
+        tail.x,
+        tail.y,
+        head.x - d.x * (r * 0.35),
+        head.y - d.y * (r * 0.35),
+        2.3,
+        col,
+    );
     draw_triangle(
         head,
         head - d * (r * 0.9) + p * (r * 0.65),
@@ -1140,6 +1440,59 @@ mod tests {
     }
 
     #[test]
+    fn test_owner_colors_pairwise_distinguishable_and_tinted() {
+        for dark in [false, true] {
+            let t = Theme::for_mode(dark);
+            let mode = if dark { "dark" } else { "light" };
+            let rings: Vec<Color> = (0..4).map(|s| t.player_color(Some(s))).collect();
+            let tinted_lands: Vec<Color> = (0..4)
+                .map(|s| composite_over(t.player_tint(Some(s)), t.granite))
+                .collect();
+
+            for i in 0..4 {
+                let d_neut = oklab_distance(tinted_lands[i], t.granite);
+                assert!(
+                    d_neut >= 0.09,
+                    "{mode}: seat {i} tinted land too close to neutral granite ({d_neut:.3})"
+                );
+                for j in (i + 1)..4 {
+                    let d_ring = oklab_distance(rings[i], rings[j]);
+                    assert!(
+                        d_ring >= 0.13,
+                        "{mode}: seat {i} vs {j} ring colours too close ({d_ring:.3})"
+                    );
+                    let d_land = oklab_distance(tinted_lands[i], tinted_lands[j]);
+                    assert!(
+                        d_land >= 0.095,
+                        "{mode}: seat {i} vs {j} tinted land too close ({d_land:.3})"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn test_embedded_fonts_preserve_nordic_and_typographic_glyphs() {
+        // TrueType `0x00010000` sfnt version header check + compact subset size
+        assert!(UI_FONT_REGULAR.len() > 4000 && UI_FONT_REGULAR.len() < 16000);
+        assert_eq!(&UI_FONT_REGULAR[0..4], &[0x00, 0x01, 0x00, 0x00]);
+
+        // Ensure Finnish diacritics and punctuation are preserved verbatim without ASCII fallback
+        for sample in [
+            "Åland",
+            "Emäsalo",
+            "Vähä-Pellinki",
+            "Björnholma",
+            "Buy 1 Tar −8 mk",
+            "Next ›",
+            "‹ Back",
+            "Korpo…",
+        ] {
+            assert_eq!(Ui::sanitize_str(sample).as_ref(), sample);
+        }
+    }
+
+    #[test]
     fn test_u_t5_island_outline_star_shaped_and_deterministic() {
         let cases = [
             (IslandSize::Skerry, 14),
@@ -1176,7 +1529,6 @@ mod tests {
 
     #[test]
     fn test_u_t6_ellipsize_respects_max_w_and_suffix() {
-        // Fake measure: 8 px per character
         let measure = |s: &str| -> f32 { s.chars().count() as f32 * 8.0 };
 
         assert_eq!(Ui::ellipsize_with("Korpo", 80.0, &measure), "Korpo");

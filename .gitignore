@@ -4,6 +4,7 @@ node_modules/
 tests/e2e/shots/
 shots-020-agy/
 shots-021-agy/
+shots-022-agy/
 tests/e2e/test-results/
 notes/*.log
 notes/*.pid

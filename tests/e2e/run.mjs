@@ -1,4 +1,4 @@
-// Saaristo v0.2.1 end-to-end Playwright suite.
+// Saaristo v0.2.2 end-to-end Playwright suite.
 //
 //   node run.mjs [all|a11y|session|setup|resume|readability|qa|shots]
 //   BASE_URL=https://knybbe.github.io/saaristo node run.mjs
@@ -16,7 +16,7 @@ import { fileURLToPath } from 'node:url';
 const HERE = dirname(fileURLToPath(import.meta.url));
 const SITE_DIR = resolve(HERE, '../../site');
 const SHOTS = join(HERE, 'shots');
-const REVIEW_SHOTS = resolve(HERE, '../../shots-021-agy');
+const REVIEW_SHOTS = resolve(HERE, '../../shots-022-agy');
 mkdirSync(SHOTS, { recursive: true });
 mkdirSync(REVIEW_SHOTS, { recursive: true });
 
@@ -303,42 +303,50 @@ async function closeBattle(game, vp) {
     u =>
       u.battle === 'rolling' ||
       u.battle === 'settled' ||
-      u.buttons.some(b => b.id === 'battle_stop') ||
-      (u.battle === null && u.buttons.some(b => b.id === 'next_phase' && b.enabled !== false)),
+      u.move_in === true ||
+      u.buttons.some(b => b.id === 'battle_stop' || b.id === 'move_confirm') ||
+      (u.battle === null && !u.move_in && u.buttons.some(b => b.id === 'next_phase' && b.enabled !== false)),
     'battle dock active or closed',
   );
-  for (let attempt = 0; attempt < 6; attempt++) {
+  for (let attempt = 0; attempt < 8; attempt++) {
     const btns = game.ui?.buttons || [];
     const stillOpen =
       game.ui?.battle != null ||
-      btns.some(b => b.id === 'battle_stop' || b.id === 'attack_again');
+      game.ui?.move_in === true ||
+      btns.some(b => b.id === 'battle_stop' || b.id === 'attack_again' || b.id === 'move_confirm');
     const hasNext = btns.some(b => b.id === 'next_phase' && b.enabled !== false);
     if (!stillOpen && hasNext) return;
     if (btns.some(b => b.id === 'battle_stop' && b.enabled !== false)) {
       await tapButton(game, vp, 'battle_stop');
+    } else if (btns.some(b => b.id === 'move_confirm' && b.enabled !== false)) {
+      await tapButton(game, vp, 'move_confirm');
     }
     const waitStart = Date.now();
     let prevBattle = game.ui?.battle;
+    let prevMoveIn = game.ui?.move_in;
     while (Date.now() - waitStart < 320) {
       await game.frames(1);
       const cur = game.ui?.buttons || [];
       const openNow =
         game.ui?.battle != null ||
-        cur.some(b => b.id === 'battle_stop' || b.id === 'attack_again');
+        game.ui?.move_in === true ||
+        cur.some(b => b.id === 'battle_stop' || b.id === 'attack_again' || b.id === 'move_confirm');
       if (!openNow && cur.some(b => b.id === 'next_phase' && b.enabled !== false)) {
         return;
       }
-      if (prevBattle === 'rolling' && game.ui?.battle === 'settled') {
+      if ((prevBattle === 'rolling' && game.ui?.battle === 'settled') || (prevMoveIn && !game.ui?.move_in)) {
         await game.frames(1);
         break;
       }
       prevBattle = game.ui?.battle;
+      prevMoveIn = game.ui?.move_in;
     }
   }
   await game.waitForUi(
     u =>
       u.battle === null &&
-      !u.buttons.some(b => b.id === 'battle_stop' || b.id === 'attack_again') &&
+      !u.move_in &&
+      !u.buttons.some(b => b.id === 'battle_stop' || b.id === 'attack_again' || b.id === 'move_confirm') &&
       u.buttons.some(b => b.id === 'next_phase' && b.enabled !== false),
     'battle closed and next_phase shown',
   );
@@ -854,7 +862,7 @@ async function setupSuite(browser, base) {
 
   // E-S5: Version badge & telemetry version
   const badgeText = await page.evaluate(() => document.querySelector('#load .badge, .badge')?.textContent || '');
-  if (!badgeText.includes('v0.2.1') || game.ui?.version !== '0.2.1') {
+  if (!badgeText.includes('v0.2.2') || game.ui?.version !== '0.2.2') {
     throw new Error(`E-S5 version mismatch: badge="${badgeText}", ui.version="${game.ui?.version}"`);
   }
   console.log(`  E-S5 ok: badge="${badgeText.trim()}", ui.version=${game.ui.version}`);
@@ -1355,6 +1363,9 @@ async function qaSuite(browser, base) {
     if (!helpBody.includes('How you lose')) {
       throw new Error(`E-Q6 help overlay text missing "How you lose": "${helpBody}"`);
     }
+    if (!helpBody.includes('Tar') || !helpBody.includes('Fish') || !helpBody.includes('Timber') || /\bT\d+\s+F\d+\s+W\d+\b/.test(helpBody)) {
+      throw new Error(`v0.2.2 help overlay missing full resource symbol legend or has letter shortcuts: "${helpBody}"`);
+    }
     m = game.mark();
     await tapButton(game, vp, 'close_help');
     await game.next(e => e.ev === 'state' && e.screen === 'title', 'help closed', 5000, m);
@@ -1383,6 +1394,27 @@ async function qaSuite(browser, base) {
     const badPlural = a11yLabels.find(b => b.label.includes('1 units'));
     if (badPlural) {
       throw new Error(`E-Q10 found "1 units" in ${JSON.stringify(badPlural)}`);
+    }
+
+    // v0.2.2 resource symbols check: no T<n> F<n> W<n> letter shortcuts anywhere in a11y or telemetry, and full names exposed
+    const shortcutRe = /\bT\d+\s+F\d+\s+W\d+\b/;
+    const badShortcutBtn = a11yLabels.find(b => shortcutRe.test(b.label));
+    if (badShortcutBtn || shortcutRe.test(JSON.stringify(snap)) || shortcutRe.test(JSON.stringify(game.ui))) {
+      throw new Error(`v0.2.2 found T<n> F<n> W<n> letter shortcut in a11y/telemetry: btn=${JSON.stringify(badShortcutBtn)}`);
+    }
+    const standingsA11y = a11yLabels.find(b => b.id === 'standings');
+    const wantResLbl = `Tar ${snap.goods[0]}, Fish ${snap.goods[1]}, Timber ${snap.goods[2]}`;
+    if (
+      snap.resources?.Tar !== snap.goods[0] ||
+      snap.resources?.Fish !== snap.goods[1] ||
+      snap.resources?.Timber !== snap.goods[2] ||
+      snap.resources_label !== wantResLbl ||
+      game.ui?.hud_resources !== wantResLbl ||
+      !standingsA11y?.label.includes(wantResLbl)
+    ) {
+      throw new Error(
+        `v0.2.2 resource names not exposed cleanly: snap.resources_label="${snap.resources_label}", ui.hud_resources="${game.ui?.hud_resources}", standings="${standingsA11y?.label}"`,
+      );
     }
 
     // E-Q1: HUD standings strip & toggle
@@ -1581,6 +1613,119 @@ async function qaSuite(browser, base) {
     await context.close();
   }
 
+  // v0.2.2 E-Q11: Reversible post-conquest troop move-in (stepper, island taps, limit reasons, mid-step save/resume, keyboard & confirm)
+  {
+    const vp = VIEWPORTS[0]; // 412x915 touch
+    const { context, page, game } = await newGame(browser, vp, 'dark', 'qa-move-in');
+    await page.goto(`${base}/?debug=1&map=aland&seed=101&save=1&reduced_motion=1`);
+    await game.waitReady();
+
+    let m = game.mark();
+    await tapButton(game, vp, 'start');
+    await game.next(e => e.ev === 'snapshot' && e.phase === 'Produce', 'Produce', 5000, m);
+    m = game.mark();
+    await tapButton(game, vp, 'next_phase');
+    await game.next(e => e.ev === 'snapshot' && e.phase === 'Trade', 'Trade', 5000, m);
+    m = game.mark();
+    await tapButton(game, vp, 'next_phase');
+    await game.next(e => e.ev === 'snapshot' && e.phase === 'Conquer', 'Conquer', 5000, m);
+
+    // Lemland (island_6, 4 units) conquers Rödhamn (island_17, neutral skerry, cap 4) -> default moved_in = 3, stay = 1
+    await tapButton(game, vp, 'island_6');
+    await game.waitForUi(u => u.selected === 6, 'selected Lemland');
+    m = game.mark();
+    await tapButton(game, vp, 'island_17');
+    let snap = await game.next(e => e.ev === 'snapshot' && e.pending_move !== null, 'conquest pending_move', 5000, m);
+    await game.waitForUi(u => u.battle === 'settled' && u.move_in === true, 'move_in UI active');
+
+    if (
+      snap.pending_move.from !== 6 ||
+      snap.pending_move.to !== 17 ||
+      snap.pending_move.moved_in !== 3 ||
+      snap.pending_move.max !== 3 ||
+      snap.pending_move.stay !== 1 ||
+      snap.pending_move.plus_reason !== 'At least 1 must stay'
+    ) {
+      throw new Error(`E-Q11 unexpected initial pending_move: ${JSON.stringify(snap.pending_move)}`);
+    }
+    const incA11yAtMax = await page.evaluate(() => {
+      const b = document.querySelector('#a11y-controls button[data-id="move_inc"]');
+      return { disabled: b?.disabled, aria: b?.getAttribute('aria-disabled'), label: b?.textContent || '' };
+    });
+    if (!incA11yAtMax.disabled || incA11yAtMax.aria !== 'true' || !incA11yAtMax.label.includes('At least 1 must stay')) {
+      throw new Error(`E-Q11 move_inc not disabled with reason at max: ${JSON.stringify(incA11yAtMax)}`);
+    }
+
+    // Decrease twice via move_dec: 3 -> 2 -> 1
+    m = game.mark();
+    await tapButton(game, vp, 'move_dec');
+    snap = await game.next(e => e.ev === 'snapshot' && e.pending_move?.moved_in === 2, 'move_dec -> 2', 5000, m);
+    if (snap.islands[17].units !== 2 || snap.islands[6].units !== 2) {
+      throw new Error(`E-Q11 island units mismatch at moved_in=2: from=${snap.islands[6].units}, to=${snap.islands[17].units}`);
+    }
+
+    m = game.mark();
+    await tapButton(game, vp, 'move_dec');
+    snap = await game.next(e => e.ev === 'snapshot' && e.pending_move?.moved_in === 1, 'move_dec -> 1', 5000, m);
+    await game.waitForUi(u => u.buttons.some(b => b.id === 'move_dec' && b.enabled === false), 'move_dec disabled at 1');
+    if (snap.pending_move.minus_reason !== 'At least 1 must move in') {
+      throw new Error(`E-Q11 expected minus_reason "At least 1 must move in", got ${JSON.stringify(snap.pending_move)}`);
+    }
+
+    // Increase via move_inc (1 -> 2), tap conquered island_17 to add 1 (2 -> 3), tap source island_6 to remove 1 (3 -> 2)
+    m = game.mark();
+    await tapButton(game, vp, 'move_inc');
+    await game.next(e => e.ev === 'snapshot' && e.pending_move?.moved_in === 2, 'move_inc -> 2', 5000, m);
+
+    const toIsl = game.snapshot.islands[17];
+    m = game.mark();
+    await press(page, vp, toIsl.x, toIsl.y);
+    await game.next(e => e.ev === 'snapshot' && e.pending_move?.moved_in === 3, 'tap conquered island -> 3', 5000, m);
+
+    const fromIsl = game.snapshot.islands[6];
+    m = game.mark();
+    await press(page, vp, fromIsl.x, fromIsl.y);
+    snap = await game.next(e => e.ev === 'snapshot' && e.pending_move?.moved_in === 2, 'tap source island -> 2', 5000, m);
+
+    // Reload mid-step and resume -> pending_move restored with moved_in=2!
+    game.resetTelemetry();
+    await page.goto(`${base}/?debug=1&save=1&reduced_motion=1`);
+    await game.waitReady();
+    m = game.mark();
+    await tapButton(game, vp, 'resume');
+    const resumedSnap = await game.next(e => e.ev === 'snapshot', 'resumed mid-move-in', 5000, m);
+    await game.waitForUi(u => u.move_in === true && u.buttons.some(b => b.id === 'move_confirm'), 'resumed move_in UI');
+    if (
+      resumedSnap.pending_move?.from !== 6 ||
+      resumedSnap.pending_move?.to !== 17 ||
+      resumedSnap.pending_move?.moved_in !== 2 ||
+      resumedSnap.islands[17].units !== 2 ||
+      resumedSnap.islands[6].units !== 2
+    ) {
+      throw new Error(`E-Q11 mid-step resume mismatch: ${JSON.stringify(resumedSnap.pending_move)}`);
+    }
+
+    // Keyboard adjust (+1 via ArrowRight -> 3, -1 via ArrowLeft -> 2) and confirm via move_confirm button
+    m = game.mark();
+    await page.keyboard.press('ArrowRight');
+    await game.next(e => e.ev === 'snapshot' && e.pending_move?.moved_in === 3, 'ArrowRight -> 3', 5000, m);
+    m = game.mark();
+    await page.keyboard.press('ArrowLeft');
+    await game.next(e => e.ev === 'snapshot' && e.pending_move?.moved_in === 2, 'ArrowLeft -> 2', 5000, m);
+
+    m = game.mark();
+    await tapButton(game, vp, 'move_confirm');
+    const doneSnap = await game.next(e => e.ev === 'snapshot' && e.pending_move === null, 'move_confirm settled', 5000, m);
+    await game.waitForUi(u => u.battle === null && !u.move_in && u.buttons.some(b => b.id === 'next_phase'), 'back to Conquer');
+    if (doneSnap.islands[17].owner !== 0 || doneSnap.islands[17].units !== 2 || doneSnap.islands[6].units !== 2) {
+      throw new Error(`E-Q11 final units after confirm mismatch: from=${doneSnap.islands[6].units}, to=${doneSnap.islands[17].units}`);
+    }
+    console.log('  E-Q11 ok: post-conquest troop move-in reversible, limit reasons exposed, mid-step save/resume & confirm verified');
+
+    game.assertClean();
+    await context.close();
+  }
+
   console.log('qa suite PASSED');
 }
 
@@ -1616,6 +1761,7 @@ async function shotsSuite(browser, base) {
     '11-market-in-conquer',
     '12-won',
     '13-lost',
+    '14-move-in',
   ];
 
   let checkPage = null;
@@ -1690,12 +1836,22 @@ async function shotsSuite(browser, base) {
         await tapButton(game, vp, 'market_close');
         await game.waitForUi(u => u.market_open === false, 'market closed');
 
-        // 07-dice (attack neutral Rödhamn = island_17 from Lemland = island_6)
+        // 07-dice (attack neutral Rödhamn = island_17 from Lemland = island_6 -> conquers with default moved_in = 3)
         m = game.mark();
         await tapButton(game, vp, 'island_17');
         await game.next(e => e.ev === 'battle', 'battle', 5000, m);
-        await game.waitForUi(u => u.battle === 'settled', 'settled dice');
+        await game.waitForUi(u => u.battle === 'settled' && u.move_in === true, 'settled dice + move-in');
         await captureVerifiedShot(game, join(SHOTS, `${label}-07-dice.png`), shotBuffers, `${label}-07`);
+
+        // 14-move-in (reversible troop move-in adjusted to 2 units so both − and + steppers and map Move 2 corridor show)
+        m = game.mark();
+        await tapButton(game, vp, 'move_dec');
+        await game.next(e => e.ev === 'snapshot' && e.pending_move?.moved_in === 2, 'move_dec -> 2', 5000, m);
+        await game.waitForUi(
+          u => u.move_in === true && u.buttons.some(b => b.id === 'move_inc' && b.enabled !== false),
+          'move_in adjusted UI',
+        );
+        await captureVerifiedShot(game, join(SHOTS, `${label}-14-move-in.png`), shotBuffers, `${label}-14`);
 
         // 08-ai-turn
         await closeBattle(game, vp);
@@ -1763,7 +1919,7 @@ async function shotsSuite(browser, base) {
         await context.close();
       }
 
-      console.log(`  shots ok: ${label} (13 screenshots)`);
+      console.log(`  shots ok: ${label} (14 screenshots)`);
     }
   }
 
@@ -1880,7 +2036,7 @@ async function shotsSuite(browser, base) {
     throw new Error(`S6 expected ${expectedTotalShots} total screenshots, captured ${shotBuffers.size}`);
   }
 
-  // Copy all verified screenshots to ~/saaristo/shots-021-agy/
+  // Copy all verified screenshots to ~/saaristo/shots-022-agy/
   for (const [fullPath] of shotBuffers) {
     const baseName = fullPath.split('/').pop();
     copyFileSync(fullPath, join(REVIEW_SHOTS, baseName));

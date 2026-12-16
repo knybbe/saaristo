@@ -9,12 +9,12 @@ use crate::sim::Rng;
 
 pub fn build_map(id: MapId) -> MapDef {
     match id {
-        MapId::Turku => build_turku(),
-        MapId::Aland => build_aland(),
-        MapId::HelsinkiPorvoo => build_helsinki(),
-        MapId::Kvarken => build_kvarken(),
-        MapId::Porvoo => build_porvoo(),
-        MapId::Pettu => build_pettu(),
+        MapId::Turku => build_fixed_map(&FIXED_TURKU),
+        MapId::Aland => build_fixed_map(&FIXED_ALAND),
+        MapId::HelsinkiPorvoo => build_fixed_map(&FIXED_HELSINKI),
+        MapId::Kvarken => build_fixed_map(&FIXED_KVARKEN),
+        MapId::Porvoo => build_fixed_map(&FIXED_PORVOO),
+        MapId::Pettu => build_fixed_map(&FIXED_PETTU),
         MapId::Random(seed) => random_map(seed),
     }
 }
@@ -62,234 +62,252 @@ fn short_for(name: &str) -> String {
     .to_string()
 }
 
-fn make_fixed_islands(
+type RawIsland = (&'static str, u8, u8, IslandSize, Good);
+
+struct FixedMapSpec {
+    id: MapId,
     map_index: u32,
-    raw: &[(&str, f32, f32, IslandSize, Good)],
-) -> Vec<IslandDef> {
-    raw.iter()
+    islands: &'static [RawIsland],
+    lanes: &'static [(u8, u8)],
+    starts: [(u8, u8); 4],
+}
+
+fn build_fixed_map(spec: &FixedMapSpec) -> MapDef {
+    let islands = spec
+        .islands
+        .iter()
         .enumerate()
         .map(|(i, &(name, u, v, size, good))| IslandDef {
             id: i,
             name: name.to_string(),
             short: short_for(name),
-            u,
-            v,
+            u: f32::from(u) / 100.0,
+            v: f32::from(v) / 100.0,
             size,
             good,
-            shape_seed: 1000 * map_index + 101 * (i as u32 + 1),
+            shape_seed: 1000 * spec.map_index + 101 * (i as u32 + 1),
         })
-        .collect()
+        .collect();
+    let lanes = spec
+        .lanes
+        .iter()
+        .map(|&(a, b)| (usize::from(a), usize::from(b)))
+        .collect();
+    let starts = spec
+        .starts
+        .map(|(a, b)| (usize::from(a), usize::from(b)));
+    MapDef::new(spec.id, islands, lanes, starts)
 }
 
-fn build_turku() -> MapDef {
+const FIXED_TURKU: FixedMapSpec = {
     use Good::*;
     use IslandSize::*;
-    let islands = make_fixed_islands(
-        0,
-        &[
-            ("Iniö", 0.20, 0.12, Medium, Timber),
-            ("Kustavi", 0.45, 0.08, Small, Tar),
-            ("Velkua", 0.66, 0.20, Small, Tar),
-            ("Rymättylä", 0.86, 0.14, Medium, Fish),
-            ("Houtskär", 0.12, 0.38, Medium, Tar),
-            ("Korpo", 0.34, 0.42, Large, Timber),
-            ("Nauvo", 0.60, 0.40, Medium, Tar),
-            ("Pargas", 0.86, 0.38, Large, Timber),
-            ("Berghamn", 0.10, 0.62, Medium, Fish),
-            ("Nötö", 0.40, 0.65, Small, Fish),
-            ("Gullkrona", 0.62, 0.62, Small, Timber),
-            ("Kimito", 0.86, 0.62, Large, Tar),
-            ("Utö", 0.20, 0.90, Skerry, Tar),
-            ("Jurmo", 0.40, 0.88, Skerry, Fish),
-            ("Rosala", 0.64, 0.86, Small, Timber),
-            ("Hiittinen", 0.86, 0.86, Medium, Fish),
+    FixedMapSpec {
+        id: MapId::Turku,
+        map_index: 0,
+        islands: &[
+            ("Iniö", 20, 12, Medium, Timber),
+            ("Kustavi", 45, 8, Small, Tar),
+            ("Velkua", 66, 20, Small, Tar),
+            ("Rymättylä", 86, 14, Medium, Fish),
+            ("Houtskär", 12, 38, Medium, Tar),
+            ("Korpo", 34, 42, Large, Timber),
+            ("Nauvo", 60, 40, Medium, Tar),
+            ("Pargas", 86, 38, Large, Timber),
+            ("Berghamn", 10, 62, Medium, Fish),
+            ("Nötö", 40, 65, Small, Fish),
+            ("Gullkrona", 62, 62, Small, Timber),
+            ("Kimito", 86, 62, Large, Tar),
+            ("Utö", 20, 90, Skerry, Tar),
+            ("Jurmo", 40, 88, Skerry, Fish),
+            ("Rosala", 64, 86, Small, Timber),
+            ("Hiittinen", 86, 86, Medium, Fish),
         ],
-    );
-    let lanes = vec![
-        (0, 1), (2, 3), (4, 5), (5, 6), (6, 7), (8, 9), (9, 10), (10, 11),
-        (12, 13), (13, 14), (14, 15), (0, 4), (4, 8), (8, 12), (1, 5), (5, 9),
-        (9, 13), (2, 6), (6, 10), (10, 14), (3, 7), (7, 11), (11, 15), (0, 5),
-        (2, 7), (5, 10), (9, 12), (10, 15),
-    ];
-    let starts = [(8, 12), (3, 2), (0, 1), (15, 14)];
-    MapDef::new(MapId::Turku, islands, lanes, starts)
-}
+        lanes: &[
+            (0, 1), (2, 3), (4, 5), (5, 6), (6, 7), (8, 9), (9, 10), (10, 11),
+            (12, 13), (13, 14), (14, 15), (0, 4), (4, 8), (8, 12), (1, 5), (5, 9),
+            (9, 13), (2, 6), (6, 10), (10, 14), (3, 7), (7, 11), (11, 15), (0, 5),
+            (2, 7), (5, 10), (9, 12), (10, 15),
+        ],
+        starts: [(8, 12), (3, 2), (0, 1), (15, 14)],
+    }
+};
 
-fn build_aland() -> MapDef {
+const FIXED_ALAND: FixedMapSpec = {
     use Good::*;
     use IslandSize::*;
-    let islands = make_fixed_islands(
-        1,
-        &[
-            ("Signilskär", 0.06, 0.42, Skerry, Tar),
-            ("Eckerö", 0.16, 0.26, Medium, Fish),
-            ("Fasta Åland", 0.32, 0.38, Large, Timber),
-            ("Simskäla", 0.48, 0.10, Skerry, Fish),
-            ("Vårdö", 0.52, 0.28, Small, Tar),
-            ("Lumparland", 0.50, 0.50, Small, Timber),
-            ("Lemland", 0.32, 0.64, Medium, Tar),
-            ("Lågskär", 0.20, 0.88, Skerry, Fish),
-            ("Föglö", 0.58, 0.70, Medium, Fish),
-            ("Sottunga", 0.72, 0.56, Small, Tar),
-            ("Kökar", 0.74, 0.88, Medium, Fish),
-            ("Kumlinge", 0.70, 0.34, Medium, Timber),
-            ("Seglinge", 0.66, 0.12, Skerry, Tar),
-            ("Enklinge", 0.84, 0.24, Skerry, Fish),
-            ("Brändö", 0.90, 0.08, Medium, Timber),
-            ("Lappo", 0.92, 0.42, Small, Fish),
-            ("Husö", 0.90, 0.66, Small, Timber),
-            ("Rödhamn", 0.44, 0.86, Skerry, Tar),
+    FixedMapSpec {
+        id: MapId::Aland,
+        map_index: 1,
+        islands: &[
+            ("Signilskär", 6, 42, Skerry, Tar),
+            ("Eckerö", 16, 26, Medium, Fish),
+            ("Fasta Åland", 32, 38, Large, Timber),
+            ("Simskäla", 48, 10, Skerry, Fish),
+            ("Vårdö", 52, 28, Small, Tar),
+            ("Lumparland", 50, 50, Small, Timber),
+            ("Lemland", 32, 64, Medium, Tar),
+            ("Lågskär", 20, 88, Skerry, Fish),
+            ("Föglö", 58, 70, Medium, Fish),
+            ("Sottunga", 72, 56, Small, Tar),
+            ("Kökar", 74, 88, Medium, Fish),
+            ("Kumlinge", 70, 34, Medium, Timber),
+            ("Seglinge", 66, 12, Skerry, Tar),
+            ("Enklinge", 84, 24, Skerry, Fish),
+            ("Brändö", 90, 8, Medium, Timber),
+            ("Lappo", 92, 42, Small, Fish),
+            ("Husö", 90, 66, Small, Timber),
+            ("Rödhamn", 44, 86, Skerry, Tar),
         ],
-    );
-    let lanes = vec![
-        (0, 1), (0, 2), (1, 2), (2, 3), (2, 4), (2, 5), (2, 6), (6, 7),
-        (5, 6), (6, 17), (7, 17), (5, 8), (4, 5), (3, 4), (3, 12), (4, 11),
-        (11, 12), (12, 14), (12, 13), (13, 14), (11, 13), (13, 15), (11, 15), (9, 11),
-        (5, 9), (8, 9), (8, 17), (8, 10), (10, 17), (9, 16), (10, 16), (15, 16),
-        (5, 11),
-    ];
-    let starts = [(6, 7), (14, 13), (1, 0), (10, 16)];
-    MapDef::new(MapId::Aland, islands, lanes, starts)
-}
+        lanes: &[
+            (0, 1), (0, 2), (1, 2), (2, 3), (2, 4), (2, 5), (2, 6), (6, 7),
+            (5, 6), (6, 17), (7, 17), (5, 8), (4, 5), (3, 4), (3, 12), (4, 11),
+            (11, 12), (12, 14), (12, 13), (13, 14), (11, 13), (13, 15), (11, 15), (9, 11),
+            (5, 9), (8, 9), (8, 17), (8, 10), (10, 17), (9, 16), (10, 16), (15, 16),
+            (5, 11),
+        ],
+        starts: [(6, 7), (14, 13), (1, 0), (10, 16)],
+    }
+};
 
-fn build_helsinki() -> MapDef {
+const FIXED_HELSINKI: FixedMapSpec = {
     use Good::*;
     use IslandSize::*;
-    let islands = make_fixed_islands(
-        2,
-        &[
-            ("Harmaja", 0.08, 0.80, Skerry, Fish),
-            ("Suomenlinna", 0.16, 0.56, Medium, Tar),
-            ("Vallisaari", 0.28, 0.72, Small, Timber),
-            ("Santahamina", 0.36, 0.48, Medium, Timber),
-            ("Laajasalo", 0.28, 0.20, Large, Tar),
-            ("Isosaari", 0.42, 0.88, Small, Tar),
-            ("Villinki", 0.50, 0.30, Small, Fish),
-            ("Kaunissaari", 0.58, 0.64, Medium, Fish),
-            ("Kulosaari", 0.64, 0.14, Medium, Timber),
-            ("Katajaluoto", 0.68, 0.88, Skerry, Tar),
-            ("Vartiosaari", 0.76, 0.46, Small, Timber),
-            ("Lauttasaari", 0.88, 0.22, Large, Fish),
-            ("Melkki", 0.90, 0.62, Medium, Tar),
-            ("Kuivasaari", 0.92, 0.88, Skerry, Fish),
+    FixedMapSpec {
+        id: MapId::HelsinkiPorvoo,
+        map_index: 2,
+        islands: &[
+            ("Harmaja", 8, 80, Skerry, Fish),
+            ("Suomenlinna", 16, 56, Medium, Tar),
+            ("Vallisaari", 28, 72, Small, Timber),
+            ("Santahamina", 36, 48, Medium, Timber),
+            ("Laajasalo", 28, 20, Large, Tar),
+            ("Isosaari", 42, 88, Small, Tar),
+            ("Villinki", 50, 30, Small, Fish),
+            ("Kaunissaari", 58, 64, Medium, Fish),
+            ("Kulosaari", 64, 14, Medium, Timber),
+            ("Katajaluoto", 68, 88, Skerry, Tar),
+            ("Vartiosaari", 76, 46, Small, Timber),
+            ("Lauttasaari", 88, 22, Large, Fish),
+            ("Melkki", 90, 62, Medium, Tar),
+            ("Kuivasaari", 92, 88, Skerry, Fish),
         ],
-    );
-    let lanes = vec![
-        (0, 1), (0, 2), (1, 2), (1, 3), (1, 4), (2, 3), (2, 5), (3, 4),
-        (3, 6), (4, 6), (3, 7), (2, 7), (5, 7), (6, 8), (7, 9), (5, 9),
-        (7, 10), (6, 10), (8, 10), (8, 11), (10, 11), (10, 12), (11, 12), (12, 13),
-        (9, 13), (4, 8),
-    ];
-    let starts = [(1, 0), (12, 13), (8, 6), (7, 5)];
-    MapDef::new(MapId::HelsinkiPorvoo, islands, lanes, starts)
-}
+        lanes: &[
+            (0, 1), (0, 2), (1, 2), (1, 3), (1, 4), (2, 3), (2, 5), (3, 4),
+            (3, 6), (4, 6), (3, 7), (2, 7), (5, 7), (6, 8), (7, 9), (5, 9),
+            (7, 10), (6, 10), (8, 10), (8, 11), (10, 11), (10, 12), (11, 12), (12, 13),
+            (9, 13), (4, 8),
+        ],
+        starts: [(1, 0), (12, 13), (8, 6), (7, 5)],
+    }
+};
 
-fn build_kvarken() -> MapDef {
+const FIXED_KVARKEN: FixedMapSpec = {
     use Good::*;
     use IslandSize::*;
-    let islands = make_fixed_islands(
-        3,
-        &[
-            ("Holmögadd", 0.06, 0.74, Skerry, Fish),
-            ("Holmön", 0.14, 0.48, Medium, Timber),
-            ("Ängesön", 0.10, 0.20, Small, Tar),
-            ("Stora Fjäderägg", 0.26, 0.30, Skerry, Fish),
-            ("Sydostbrotten", 0.30, 0.62, Skerry, Tar),
-            ("Fjärdgrund", 0.26, 0.88, Skerry, Fish),
-            ("Norrskär", 0.42, 0.10, Skerry, Fish),
-            ("Valsörarna", 0.44, 0.42, Small, Fish),
-            ("Rönnskär", 0.46, 0.74, Medium, Timber),
-            ("Mickelsörarna", 0.58, 0.24, Small, Tar),
-            ("Molpehällorna", 0.60, 0.56, Skerry, Timber),
-            ("Bredskär", 0.62, 0.90, Skerry, Tar),
-            ("Björkö", 0.72, 0.40, Medium, Fish),
-            ("Södra Vallgrund", 0.74, 0.70, Medium, Timber),
-            ("Köklot", 0.74, 0.12, Small, Fish),
-            ("Replot", 0.90, 0.48, Large, Tar),
-            ("Bergö", 0.84, 0.90, Medium, Fish),
-            ("Panike", 0.92, 0.28, Small, Timber),
-            ("Österö", 0.94, 0.70, Small, Tar),
-            ("Maxmo", 0.92, 0.08, Medium, Timber),
+    FixedMapSpec {
+        id: MapId::Kvarken,
+        map_index: 3,
+        islands: &[
+            ("Holmögadd", 6, 74, Skerry, Fish),
+            ("Holmön", 14, 48, Medium, Timber),
+            ("Ängesön", 10, 20, Small, Tar),
+            ("Stora Fjäderägg", 26, 30, Skerry, Fish),
+            ("Sydostbrotten", 30, 62, Skerry, Tar),
+            ("Fjärdgrund", 26, 88, Skerry, Fish),
+            ("Norrskär", 42, 10, Skerry, Fish),
+            ("Valsörarna", 44, 42, Small, Fish),
+            ("Rönnskär", 46, 74, Medium, Timber),
+            ("Mickelsörarna", 58, 24, Small, Tar),
+            ("Molpehällorna", 60, 56, Skerry, Timber),
+            ("Bredskär", 62, 90, Skerry, Tar),
+            ("Björkö", 72, 40, Medium, Fish),
+            ("Södra Vallgrund", 74, 70, Medium, Timber),
+            ("Köklot", 74, 12, Small, Fish),
+            ("Replot", 90, 48, Large, Tar),
+            ("Bergö", 84, 90, Medium, Fish),
+            ("Panike", 92, 28, Small, Timber),
+            ("Österö", 94, 70, Small, Tar),
+            ("Maxmo", 92, 8, Medium, Timber),
         ],
-    );
-    let lanes = vec![
-        (0, 1), (0, 4), (0, 5), (1, 2), (1, 3), (1, 4), (2, 3), (2, 6),
-        (3, 6), (3, 7), (3, 4), (4, 7), (4, 5), (5, 8), (6, 7), (6, 9),
-        (7, 9), (7, 10), (7, 8), (8, 10), (8, 11), (5, 11), (9, 14), (9, 12),
-        (9, 10), (10, 12), (10, 13), (11, 13), (12, 14), (12, 15), (12, 13), (13, 15),
-        (13, 16), (14, 19), (14, 17), (12, 17), (17, 19), (15, 17), (15, 18), (13, 18),
-        (16, 18),
-    ];
-    let starts = [(1, 4), (19, 14), (16, 18), (8, 11)];
-    MapDef::new(MapId::Kvarken, islands, lanes, starts)
-}
+        lanes: &[
+            (0, 1), (0, 4), (0, 5), (1, 2), (1, 3), (1, 4), (2, 3), (2, 6),
+            (3, 6), (3, 7), (3, 4), (4, 7), (4, 5), (5, 8), (6, 7), (6, 9),
+            (7, 9), (7, 10), (7, 8), (8, 10), (8, 11), (5, 11), (9, 14), (9, 12),
+            (9, 10), (10, 12), (10, 13), (11, 13), (12, 14), (12, 15), (12, 13), (13, 15),
+            (13, 16), (14, 19), (14, 17), (12, 17), (17, 19), (15, 17), (15, 18), (13, 18),
+            (16, 18),
+        ],
+        starts: [(1, 4), (19, 14), (16, 18), (8, 11)],
+    }
+};
 
-fn build_porvoo() -> MapDef {
+const FIXED_PORVOO: FixedMapSpec = {
     use Good::*;
     use IslandSize::*;
-    let islands = make_fixed_islands(
-        5,
-        &[
-            ("Emäsalo", 0.10, 0.20, Large, Timber),
-            ("Kråkö", 0.30, 0.08, Large, Tar),
-            ("Sarvisalo", 0.78, 0.10, Large, Timber),
-            ("Onas", 0.08, 0.52, Medium, Fish),
-            ("Vessöö", 0.40, 0.26, Medium, Tar),
-            ("Tirmo", 0.64, 0.30, Small, Fish),
-            ("Vähä-Pellinki", 0.86, 0.40, Large, Tar),
-            ("Suur-Pellinki", 0.50, 0.52, Large, Timber),
-            ("Tunnholmen", 0.22, 0.72, Small, Fish),
-            ("Söderskär", 0.40, 0.88, Skerry, Tar),
-            ("Lökön", 0.72, 0.58, Medium, Timber),
-            ("Granön", 0.90, 0.26, Medium, Fish),
-            ("Björnholmen", 0.64, 0.66, Skerry, Fish),
-            ("Bockholmen", 0.86, 0.80, Skerry, Tar),
-            ("Baggholmen", 0.62, 0.86, Skerry, Timber),
-            ("Kivisaari", 0.30, 0.46, Small, Tar),
+    FixedMapSpec {
+        id: MapId::Porvoo,
+        map_index: 5,
+        islands: &[
+            ("Emäsalo", 10, 20, Large, Timber),
+            ("Kråkö", 30, 8, Large, Tar),
+            ("Sarvisalo", 78, 10, Large, Timber),
+            ("Onas", 8, 52, Medium, Fish),
+            ("Vessöö", 40, 26, Medium, Tar),
+            ("Tirmo", 64, 30, Small, Fish),
+            ("Vähä-Pellinki", 86, 40, Large, Tar),
+            ("Suur-Pellinki", 50, 52, Large, Timber),
+            ("Tunnholmen", 22, 72, Small, Fish),
+            ("Söderskär", 40, 88, Skerry, Tar),
+            ("Lökön", 72, 58, Medium, Timber),
+            ("Granön", 90, 26, Medium, Fish),
+            ("Björnholmen", 64, 66, Skerry, Fish),
+            ("Bockholmen", 86, 80, Skerry, Tar),
+            ("Baggholmen", 62, 86, Skerry, Timber),
+            ("Kivisaari", 30, 46, Small, Tar),
         ],
-    );
-    let lanes = vec![
-        (0, 1), (0, 3), (0, 4), (0, 15), (1, 4), (2, 5), (2, 11), (3, 8),
-        (4, 7), (4, 15), (5, 6), (5, 7), (5, 11), (6, 10), (6, 11), (6, 13),
-        (7, 10), (7, 12), (7, 15), (8, 9), (9, 12), (9, 14), (10, 12), (10, 13),
-        (12, 13), (12, 14), (13, 14),
-    ];
-    let starts = [(3, 8), (4, 15), (10, 12), (11, 5)];
-    MapDef::new(MapId::Porvoo, islands, lanes, starts)
-}
+        lanes: &[
+            (0, 1), (0, 3), (0, 4), (0, 15), (1, 4), (2, 5), (2, 11), (3, 8),
+            (4, 7), (4, 15), (5, 6), (5, 7), (5, 11), (6, 10), (6, 11), (6, 13),
+            (7, 10), (7, 12), (7, 15), (8, 9), (9, 12), (9, 14), (10, 12), (10, 13),
+            (12, 13), (12, 14), (13, 14),
+        ],
+        starts: [(3, 8), (4, 15), (10, 12), (11, 5)],
+    }
+};
 
-fn build_pettu() -> MapDef {
+const FIXED_PETTU: FixedMapSpec = {
     use Good::*;
     use IslandSize::*;
-    let islands = make_fixed_islands(
-        6,
-        &[
-            ("Pettu", 0.62, 0.50, Large, Timber),
-            ("Ulkoluoto", 0.50, 0.22, Medium, Tar),
-            ("Siksalo", 0.36, 0.46, Medium, Fish),
-            ("Ramsö", 0.10, 0.30, Medium, Timber),
-            ("Grytholmen", 0.22, 0.36, Small, Tar),
-            ("Träskö", 0.12, 0.10, Small, Fish),
-            ("Niksaari", 0.30, 0.06, Small, Timber),
-            ("Björnholma", 0.54, 0.08, Small, Fish),
-            ("Vähämaa", 0.40, 0.16, Skerry, Tar),
-            ("Storön", 0.90, 0.88, Medium, Fish),
-            ("Lammholmen", 0.78, 0.80, Skerry, Tar),
-            ("Kråkholmen", 0.80, 0.62, Skerry, Timber),
-            ("Svartholmen", 0.46, 0.64, Small, Fish),
-            ("Tallholmen", 0.68, 0.88, Small, Tar),
-            ("Norrholmen", 0.46, 0.80, Skerry, Timber),
-            ("Storholmen", 0.40, 0.28, Skerry, Fish),
+    FixedMapSpec {
+        id: MapId::Pettu,
+        map_index: 6,
+        islands: &[
+            ("Pettu", 62, 50, Large, Timber),
+            ("Ulkoluoto", 50, 22, Medium, Tar),
+            ("Siksalo", 36, 46, Medium, Fish),
+            ("Ramsö", 10, 30, Medium, Timber),
+            ("Grytholmen", 22, 36, Small, Tar),
+            ("Träskö", 12, 10, Small, Fish),
+            ("Niksaari", 30, 6, Small, Timber),
+            ("Björnholma", 54, 8, Small, Fish),
+            ("Vähämaa", 40, 16, Skerry, Tar),
+            ("Storön", 90, 88, Medium, Fish),
+            ("Lammholmen", 78, 80, Skerry, Tar),
+            ("Kråkholmen", 80, 62, Skerry, Timber),
+            ("Svartholmen", 46, 64, Small, Fish),
+            ("Tallholmen", 68, 88, Small, Tar),
+            ("Norrholmen", 46, 80, Skerry, Timber),
+            ("Storholmen", 40, 28, Skerry, Fish),
         ],
-    );
-    let lanes = vec![
-        (0, 11), (0, 12), (1, 7), (1, 8), (1, 15), (2, 4), (2, 12), (2, 15),
-        (3, 4), (3, 5), (4, 15), (5, 6), (6, 8), (7, 8), (8, 15), (9, 10),
-        (9, 13), (10, 11), (10, 13), (12, 14), (13, 14),
-    ];
-    let starts = [(1, 8), (2, 12), (3, 5), (9, 10)];
-    MapDef::new(MapId::Pettu, islands, lanes, starts)
-}
+        lanes: &[
+            (0, 11), (0, 12), (1, 7), (1, 8), (1, 15), (2, 4), (2, 12), (2, 15),
+            (3, 4), (3, 5), (4, 15), (5, 6), (6, 8), (7, 8), (8, 15), (9, 10),
+            (9, 13), (10, 11), (10, 13), (12, 14), (13, 14),
+        ],
+        starts: [(1, 8), (2, 12), (3, 5), (9, 10)],
+    }
+};
 
 const RANDOM_NAMES: [&str; 40] = [
     "Airisto",

@@ -58,16 +58,21 @@ impl Layout {
         phase: Phase,
         is_ai: bool,
         has_battle: bool,
+        has_pending_move: bool,
         market_open_in_conquer: bool,
     ) -> f32 {
         let raw: f32 = if is_ai {
             132.0
+        } else if has_battle && has_pending_move {
+            274.0
         } else if has_battle {
             236.0
+        } else if has_pending_move {
+            188.0
         } else {
             match phase {
                 Phase::Produce => 176.0,
-                Phase::Trade => 214.0,
+                Phase::Trade => 224.0,
                 Phase::Conquer => {
                     if market_open_in_conquer {
                         224.0
@@ -847,7 +852,7 @@ pub struct MapDrawState<'a> {
 pub fn compute_lane_highlights(gs: &GameState, selected: Option<usize>) -> Vec<LaneHighlightInfo> {
     let mut out = Vec::new();
     let pid = gs.current as u8;
-    if gs.current != 0 || gs.phase != Phase::Conquer {
+    if gs.current != 0 || gs.phase != Phase::Conquer || gs.pending_move.is_some() {
         return out;
     }
     let Some(sel) = selected else {
@@ -897,14 +902,16 @@ pub fn compute_map_labels(
     let phone = layout.map_rect.w < 620.0;
     let label_px = if phone { 14.0 } else { 16.0 };
     let badge_px = if phone { 15.0 } else { 16.0 };
+    let pm_pair = gs.pending_move.map(|pm| (pm.from, pm.to));
 
     let inputs: Vec<LabelInput> = (0..gs.map.len())
         .map(|id| {
             let def = &gs.map.islands[id];
             let ist = gs.islands[id];
-            let is_sel = selected == Some(id);
+            let in_pm = pm_pair.is_some_and(|(a, b)| a == id || b == id);
+            let is_sel = selected == Some(id) || in_pm;
             let is_foc = focused_island == Some(id) || cursor == Some(id);
-            let in_bat = battle_pair.is_some_and(|(a, b)| a == id || b == id);
+            let in_bat = battle_pair.is_some_and(|(a, b)| a == id || b == id) || in_pm;
             let cap = def.size.capacity();
             let badge_text = match ist.owner {
                 Some(o) => {
@@ -940,7 +947,13 @@ pub fn compute_map_labels(
         })
         .collect();
 
-    layout_labels(&inputs, layout.map_rect, &|txt, sz| ui.text_size(txt, sz).x)
+    layout_labels(&inputs, layout.map_rect, &|txt, sz| {
+        if (sz - badge_px).abs() < 0.25 && (txt.starts_with(['Y', 'K', 'S', 'O', '·'])) {
+            ui.text_size_bold(txt, sz).x
+        } else {
+            ui.text_size(txt, sz).x
+        }
+    })
 }
 
 pub fn compute_map_popups(
@@ -1038,15 +1051,22 @@ pub fn draw_map(
         let mid = (p0 + p1) * 0.5;
         let span = (t1 - t0).max(0.0);
 
+        let lane_halo = if theme.dark {
+            Color::new(0.01, 0.04, 0.09, 0.85)
+        } else {
+            Color::new(1.0, 1.0, 1.0, 0.88)
+        };
         match hl.kind {
             "attack" => {
+                draw_line(p0.x, p0.y, p1.x, p1.y, 6.4, lane_halo);
                 draw_line(p0.x, p0.y, p1.x, p1.y, 4.0, theme.red);
-                // Red dashed target ring around destination
-                draw_dashed_ring(pb, rb * 1.24, 14, 2.5, theme.red);
+                // Contrasting halo + red dashed target ring around destination
+                draw_dashed_ring(pb, rb * 1.26, 14, 4.6, lane_halo);
+                draw_dashed_ring(pb, rb * 1.26, 14, 2.6, theme.red);
                 // Midpoint plate with crossed-swords icon (+ "Attack" when space allows)
                 let show_word = span >= 78.0;
                 let tw = if show_word {
-                    ui.text_size("Attack", 14.0).x + 20.0
+                    ui.text_size_bold("Attack", 14.0).x + 22.0
                 } else {
                     20.0
                 };
@@ -1054,12 +1074,13 @@ pub fn draw_map(
                 ui.plate(pr, theme.label_plate, Some(theme.red));
                 if show_word {
                     draw_swords_icon(pr.x + 10.0, mid.y, 5.5, theme.red);
-                    ui.text("Attack", pr.x + 18.0, mid.y, 14.0, theme.ink, Align::Left);
+                    ui.text_bold("Attack", pr.x + 18.0, mid.y, 14.0, theme.ink, Align::Left);
                 } else {
                     draw_swords_icon(mid.x, mid.y, 5.8, theme.red);
                 }
             }
             "move" => {
+                draw_dashed_segment(p0, p1, 5.2, lane_halo, 8.0, 5.0);
                 draw_dashed_segment(p0, p1, 3.0, theme.green, 8.0, 5.0);
                 // Directional chevrons every ~18 px
                 let perp = vec2(-dir.y, dir.x);
@@ -1071,7 +1092,7 @@ pub fn draw_map(
                         cp.y - dir.y * 4.5 + perp.y * 4.0,
                         cp.x,
                         cp.y,
-                        2.0,
+                        2.2,
                         theme.green,
                     );
                     draw_line(
@@ -1079,14 +1100,14 @@ pub fn draw_map(
                         cp.y - dir.y * 4.5 - perp.y * 4.0,
                         cp.x,
                         cp.y,
-                        2.0,
+                        2.2,
                         theme.green,
                     );
                     ct += 18.0;
                 }
                 let show_word = span >= 70.0;
                 let tw = if show_word {
-                    ui.text_size("Move", 14.0).x + 20.0
+                    ui.text_size_bold("Move", 14.0).x + 22.0
                 } else {
                     20.0
                 };
@@ -1094,7 +1115,7 @@ pub fn draw_map(
                 ui.plate(pr, theme.label_plate, Some(theme.green));
                 if show_word {
                     draw_arrow_icon(pr.x + 10.0, mid.y, dir, 5.2, theme.green);
-                    ui.text("Move", pr.x + 18.0, mid.y, 14.0, theme.ink, Align::Left);
+                    ui.text_bold("Move", pr.x + 18.0, mid.y, 14.0, theme.ink, Align::Left);
                 } else {
                     draw_arrow_icon(mid.x, mid.y, dir, 5.5, theme.green);
                 }
@@ -1109,7 +1130,48 @@ pub fn draw_map(
         }
     }
 
-    if let Some(hl) = st.highlight {
+    // Active post-conquest troop transfer corridor when `pending_move` is open (shoreline-to-shoreline arrow, never overlapping labels)
+    if let Some(pm) = st.gs.pending_move {
+        if pm.from < n && pm.to < n {
+            let pa = layout.island_pos(map, pm.from, st.view);
+            let pb = layout.island_pos(map, pm.to, st.view);
+            let ra = layout.island_visual_radius(map, pm.from, st.view);
+            let rb = layout.island_visual_radius(map, pm.to, st.view);
+            let delta = pb - pa;
+            let len = delta.length();
+            if len > 8.0 {
+                let dir = delta / len;
+                let perp = vec2(-dir.y, dir.x);
+                let ang_ab = delta.y.atan2(delta.x);
+                let ang_ba = (-delta.y).atan2(-delta.x);
+                let t0 = ra * outline_rho_at(&st.geom.outlines[pm.from], ang_ab) * 1.24;
+                let t1 =
+                    (len - rb * outline_rho_at(&st.geom.outlines[pm.to], ang_ba) * 1.26).max(t0);
+                let p0 = pa + dir * t0;
+                let p1 = pa + dir * t1;
+                let halo = if theme.dark {
+                    Color::new(0.01, 0.04, 0.09, 0.88)
+                } else {
+                    Color::new(1.0, 1.0, 1.0, 0.92)
+                };
+                draw_line(p0.x, p0.y, p1.x, p1.y, 7.0, halo);
+                draw_line(p0.x, p0.y, p1.x, p1.y, 4.2, theme.green);
+                let tip = p0.lerp(p1, 0.62);
+                draw_triangle(
+                    tip + dir * 9.5,
+                    tip - dir * 7.5 + perp * 7.2,
+                    tip - dir * 7.5 - perp * 7.2,
+                    halo,
+                );
+                draw_triangle(
+                    tip + dir * 8.0,
+                    tip - dir * 6.2 + perp * 5.8,
+                    tip - dir * 6.2 - perp * 5.8,
+                    theme.green,
+                );
+            }
+        }
+    } else if let Some(hl) = st.highlight {
         if hl.from < n && hl.to < n {
             let pa = layout.island_pos(map, hl.from, st.view);
             let pb = layout.island_pos(map, hl.to, st.view);
@@ -1127,7 +1189,8 @@ pub fn draw_map(
         }
     }
 
-    // Layer 8 & 10: Ownership shore rings, geometric patterns, pennants, and selection/focus rings
+    // Layer 8 & 10: Saturated island land tint, bold shore bands, geometric patterns, pennants, and selection rings
+    let pm_pair = st.gs.pending_move.map(|pm| (pm.from, pm.to));
     for id in 0..n {
         let ist = st.gs.islands[id];
         let c = layout.island_pos(map, id, st.view);
@@ -1137,51 +1200,93 @@ pub fn draw_map(
         ui.register_target(&format!("island_{id}"), hit);
 
         let owner_col = theme.player_color(ist.owner);
-        let is_sel = st.selected == Some(id);
+        let in_pm = pm_pair.is_some_and(|(a, b)| a == id || b == id);
+        let is_sel = st.selected == Some(id) || in_pm;
 
+        // Distinct beacon selection ring (white+gold/navy dual ring outside shore band so it never confuses with Blue/Red seats)
+        let sel_outer = if theme.dark {
+            Color::new(1.0, 0.94, 0.52, 1.0)
+        } else {
+            Color::new(0.04, 0.12, 0.22, 0.96)
+        };
+        let sel_inner = if theme.dark {
+            Color::new(0.02, 0.06, 0.12, 0.92)
+        } else {
+            Color::new(1.0, 0.92, 0.36, 1.0)
+        };
         if is_sel {
             let pulse = if st.waves_frozen {
                 1.0
             } else {
-                0.7 + 0.3 * (st.time * 4.5).sin()
+                0.75 + 0.25 * (st.time * 4.5).sin()
             };
             draw_star_poly(
                 c,
                 out,
-                r * 1.22,
-                Color::new(theme.accent.r, theme.accent.g, theme.accent.b, 0.22 * pulse),
+                r * 1.25,
+                Color::new(1.0, 0.94, 0.45, (if theme.dark { 0.18 } else { 0.26 }) * pulse),
             );
-            draw_star_outline(c, out, r * 1.17, 3.0, theme.accent);
+            draw_star_outline(c, out, r * 1.22, 5.0, sel_inner);
+            draw_star_outline(c, out, r * 1.22, 2.6, sel_outer);
         } else if st.cursor == Some(id) && st.focused_island != Some(id) {
-            draw_star_outline(c, out, r * 1.17, 2.2, theme.accent);
+            draw_star_outline(c, out, r * 1.21, 3.8, sel_inner);
+            draw_star_outline(c, out, r * 1.21, 2.0, sel_outer);
         }
 
-        // Shore ring + pattern (§5.3)
+        // Ownership land tint (~44-48% alpha) + thick shore band + secondary pattern (Neutral stays untinted stone)
         if ist.owner.is_some() {
+            let tint = theme.player_tint(ist.owner);
+            draw_star_poly(c, out, r * 1.04, tint);
+
+            let casing = if theme.dark {
+                Color::new(0.02, 0.05, 0.10, 0.88)
+            } else {
+                Color::new(1.0, 1.0, 1.0, 0.85)
+            };
             draw_star_outline(
                 c,
                 out,
                 r * 1.10,
-                if is_sel { 4.0 } else { 3.0 },
+                if is_sel { 6.6 } else { 5.8 },
+                casing,
+            );
+            draw_star_outline(
+                c,
+                out,
+                r * 1.10,
+                if is_sel { 4.6 } else { 3.8 },
                 owner_col,
             );
-            draw_owner_pattern_organic(c, r, out, ist.owner, owner_col);
+            draw_star_outline(
+                c,
+                out,
+                r * 1.01,
+                2.0,
+                Color::new(tint.r, tint.g, tint.b, 0.85),
+            );
+            draw_owner_pattern_organic(c, r, out, ist.owner, owner_col, casing);
 
             // Upper-right shore pennant flag
             let fang = -std::f32::consts::FRAC_PI_4 * 0.85;
             let frho = outline_rho_at(out, fang);
             let base = c + vec2(fang.cos(), fang.sin()) * (r * frho * 0.92);
-            let pole_top = base + vec2(0.0, -11.0);
+            let pole_top = base + vec2(0.0, -12.0);
             let pole_col = if theme.dark { WHITE } else { theme.ink };
-            draw_line(base.x, base.y, pole_top.x, pole_top.y, 1.5, pole_col);
+            draw_line(base.x, base.y, pole_top.x, pole_top.y, 1.8, pole_col);
+            draw_triangle(
+                pole_top + vec2(-0.6, -0.8),
+                pole_top + vec2(11.4, 3.8),
+                pole_top + vec2(-0.6, 8.2),
+                casing,
+            );
             draw_triangle(
                 pole_top,
-                pole_top + vec2(10.0, 3.5),
-                pole_top + vec2(0.0, 7.0),
+                pole_top + vec2(10.5, 3.8),
+                pole_top + vec2(0.0, 7.5),
                 owner_col,
             );
         } else {
-            draw_dashed_outline(c, out, r * 1.09, 1.8, owner_col);
+            draw_dashed_outline(c, out, r * 1.08, 1.7, owner_col);
         }
     }
 
@@ -1226,7 +1331,8 @@ pub fn draw_map(
         let id = bb.id;
         let def = &map.islands[id];
         let ist = st.gs.islands[id];
-        let is_sel = st.selected == Some(id);
+        let in_pm = pm_pair.is_some_and(|(a, b)| a == id || b == id);
+        let is_sel = st.selected == Some(id) || in_pm;
         let is_foc = st.focused_island == Some(id) || st.cursor == Some(id);
         let cap = def.size.capacity();
         let txt = match ist.owner {
@@ -1254,12 +1360,12 @@ pub fn draw_map(
         let fill = theme.player_color(ist.owner);
         let ink = theme.player_badge_ink(ist.owner);
         let halo = if theme.dark {
-            Color::new(0.0, 0.0, 0.0, 0.65)
+            Color::new(0.0, 0.0, 0.0, 0.82)
         } else {
-            Color::new(1.0, 1.0, 1.0, 0.70)
+            Color::new(1.0, 1.0, 1.0, 0.90)
         };
-        ui.plate(bb.rect, fill, Some(halo));
-        ui.text(
+        ui.seat_badge_plate(bb.rect, ist.owner, fill, halo);
+        ui.text_bold(
             &txt,
             bb.rect.x + bb.rect.w * 0.5,
             bb.rect.y + bb.rect.h * 0.5,
@@ -1336,46 +1442,58 @@ fn draw_owner_pattern_organic(
     outline: &[(f32, f32)],
     owner: Option<u8>,
     col: Color,
+    halo: Color,
 ) {
     match owner {
         Some(0) => {
-            // You: double ring
-            draw_star_outline(c, outline, r * 0.94, 1.6, col);
+            // You: high-contrast inner double ring
+            draw_star_outline(c, outline, r * 0.88, 3.6, halo);
+            draw_star_outline(c, outline, r * 0.88, 2.0, col);
         }
         Some(1) => {
-            // Kari: 6 outward coastline ticks
-            for i in 0..6 {
-                let a = std::f32::consts::FRAC_PI_6 + i as f32 * (std::f32::consts::TAU / 6.0);
+            // Kari: 8 bold outward coastline spikes
+            for i in 0..8 {
+                let a = std::f32::consts::FRAC_PI_8 + i as f32 * (std::f32::consts::TAU / 8.0);
                 let rho = outline_rho_at(outline, a);
                 let dir = vec2(a.cos(), a.sin());
                 let p0 = c + dir * (r * rho * 1.08);
-                let p1 = c + dir * (r * rho * 1.24 + 2.5);
-                draw_line(p0.x, p0.y, p1.x, p1.y, 2.3, col);
+                let p1 = c + dir * (r * rho * 1.25 + 3.0);
+                draw_line(p0.x, p0.y, p1.x, p1.y, 4.4, halo);
+                draw_line(p0.x, p0.y, p1.x, p1.y, 2.6, col);
             }
         }
         Some(2) => {
-            // Signe: 8 coastal dots
+            // Signe: 8 bold coastal beads
             for i in 0..8 {
                 let a = i as f32 * (std::f32::consts::TAU / 8.0);
                 let rho = outline_rho_at(outline, a);
-                let p = c + vec2(a.cos(), a.sin()) * (r * rho * 1.18 + 1.5);
-                draw_circle(p.x, p.y, 2.3, col);
+                let p = c + vec2(a.cos(), a.sin()) * (r * rho * 1.18 + 1.8);
+                draw_circle(p.x, p.y, 3.8, halo);
+                draw_circle(p.x, p.y, 2.7, col);
             }
         }
         Some(3) => {
-            // Olof: 4 cardinal tangent bars
-            for i in 0..4 {
-                let a = i as f32 * std::f32::consts::FRAC_PI_2;
+            // Olof: 6 bold tangent bars
+            for i in 0..6 {
+                let a = i as f32 * (std::f32::consts::TAU / 6.0);
                 let rho = outline_rho_at(outline, a);
                 let dir = vec2(a.cos(), a.sin());
                 let perp = vec2(-dir.y, dir.x);
-                let p = c + dir * (r * rho * 1.18 + 1.5);
+                let p = c + dir * (r * rho * 1.18 + 1.8);
                 draw_line(
-                    p.x - perp.x * 4.0,
-                    p.y - perp.y * 4.0,
-                    p.x + perp.x * 4.0,
-                    p.y + perp.y * 4.0,
-                    2.4,
+                    p.x - perp.x * 4.5,
+                    p.y - perp.y * 4.5,
+                    p.x + perp.x * 4.5,
+                    p.y + perp.y * 4.5,
+                    4.4,
+                    halo,
+                );
+                draw_line(
+                    p.x - perp.x * 4.2,
+                    p.y - perp.y * 4.2,
+                    p.x + perp.x * 4.2,
+                    p.y + perp.y * 4.2,
+                    2.6,
                     col,
                 );
             }
@@ -1643,7 +1761,7 @@ mod tests {
         ];
 
         for (sw, sh) in viewports {
-            let dh = Layout::target_bottom_dock_h(sh, if sw < 620.0 { 88.0 } else if sh < 450.0 { 48.0 } else { 56.0 }, Phase::Produce, false, false, false);
+            let dh = Layout::target_bottom_dock_h(sh, if sw < 620.0 { 88.0 } else if sh < 450.0 { 48.0 } else { 56.0 }, Phase::Produce, false, false, false, false);
             let layout = Layout::compute(sw, sh, dh, None);
             let phone = layout.map_rect.w < 620.0;
             let label_px = if phone { 14.0 } else { 16.0 };

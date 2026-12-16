@@ -1,6 +1,25 @@
-# Saaristo: status (prototype v0.2.1, Preview)
+# Saaristo: status (prototype v0.2.2, Preview)
 
-_Updated 2026-12-12._
+_Updated 2026-12-16._
+
+## v0.2.2: legible font, resource symbols, reversible post-conquest troop move, stronger owner colours
+
+- **Embedded antialiased sans-serif font (`src/ui.rs`, `src/fonts/`)**: Replaced macroquad's built-in `ProggyClean` bitmap font everywhere on the canvas with an embedded `VALID_GLYPHS` subset of **Atkinson Hyperlegible** (SIL OFL 1.1, `src/fonts/OFL.txt`), pre-warmed once per DPI into a `FilterMode::Linear` glyph atlas (`[14, 16, 18, 20, 24, 28, 36]`) with smooth sub-pixel antialiased bold stems, cap-height optical centering, native Nordic diacritics (`ä ö å Ä Ö Å`), and real typographic punctuation (`· – — − × … ‹ ›`).
+- **Procedural resource pictograms (`src/ui.rs`, `src/main.rs`)**: Replaced every one-letter `T4 F1 W1` shortcut in the top HUD and standings sheet with procedural vector pictograms — dark hooped barrel for **Tar**, blue forked-tail fish silhouette for **Fish**, and layered green spruce + brown trunk for **Timber** — paired with counts/words across HUD, Produce, Trade, Conquer, and a Help Page 1 symbol legend, plus desktop hover tooltips and full-word `"Tar X, Fish Y, Timber Z"` accessibility/telemetry labels.
+- **Reversible post-conquest troop move-in (`src/sim.rs`, `src/ai.rs`, `src/render.rs`, `src/main.rs`)**: Added deterministic `PendingMoveIn`, `Action::SetMoveIn(i32)`, and `Action::ConfirmMoveIn` (persisted backward-compatibly in `saaristo-save-v2` as an optional 16th field). After a human conquest (when the match has not ended), the battle dock opens a `Move troops` card defaulted to the maximum legal transfer `min(total - 1, capacity)` with `− N +` steppers, direct source/conquered island taps, keyboard Arrow/Enter support, explicit disabled-limit reasons (`"At least 1 must stay"`, `"Island full (cap N)"`, `"At least 1 must move in"`), and a live map transfer corridor until `Confirm`. AI seats retain automatic transfer.
+- **Stronger owner colours & secondary cues (`src/ui.rs`, `src/render.rs`)**: Upgraded seat colours (Cobalt Blue, Crimson Red, Golden Amber, Orchid Purple) with a `~44–48%` saturated land tint over owned islands (keeping Neutral untinted granite), contrasting shoreline halo + `3.8–4.6 px` shore band, stronger per-seat coastal patterns, distinct per-seat badge plate shapes (pill `Y`, octagon `K`, top/bottom-ruled shield `S`, side-barred square `O`), and haloed dual-ring selection/lane highlights verified by WCAG AA and pairwise Oklab distance unit tests.
+- **Sizes & verification**:
+  - Release WASM: **683,530 bytes raw (~667.5 KiB), 265,773 bytes gzip (~259.5 KiB)** (within the 266,240-byte / 260 KiB budget).
+  - `cargo test`: **50/50** passing; `cargo clippy` clean on both native and `wasm32-unknown-unknown`.
+  - Playwright e2e (`node tests/e2e/run.mjs`): all 7 suites (`a11y`, `session`, `setup`, `resume`, `readability`, `qa`, `shots` — 210 PNGs) passing locally with zero console/WebGL/page errors; manual screenshot review verified legible antialiased text, resource pictograms, reversible post-conquest move-in dock, non-overlapping Trade dock, and distinct owner colours across Pettu and Åland `412×915` light and dark.
+
+## Known weaknesses
+
+- Market uses deterministic 1-mark supply steps and end-of-round drift without random M.U.L.E. colony events (storms, tar fires, bumper catches) yet.
+- Regular friendly unit movement in Conquer repositions 1 unit per tap between adjacent owned islands (only post-conquest occupation uses a multi-unit `− N +` stepper).
+- Online multiplayer (`PlayerKind::Remote`) is unimplemented, though `GameState` and `Action` (including `SetMoveIn` / `ConfirmMoveIn`) are pure, deterministic, and v2-serializable.
+
+---
 
 ## v0.2.1: Porvoo and Pettu maps, Helsinki rename, renderer-independent wave test, phone map fill
 
@@ -13,13 +32,6 @@ _Updated 2026-12-12._
   - Release WASM: **652,280 bytes raw (~637.0 KiB), 250,625 bytes gzip (~244.8 KiB)** (within the 266,240-byte / 260 KiB budget).
   - `cargo test`: **46/46** passing; `cargo clippy` clean on both native and `wasm32-unknown-unknown`.
   - Playwright e2e (`node tests/e2e/run.mjs`): all 7 suites (`a11y`, `session`, `setup`, `resume`, `readability`, `qa`, `shots` — 200 PNGs) passing locally with zero console/WebGL/page errors; manual screenshot review confirmed clean labels, full portrait map fill, and non-overlapping 7-map setup cards on `360×780` and `412×915` light and dark.
-
-## Known weaknesses
-
-- Market uses deterministic 1-mark supply steps and end-of-round drift without random M.U.L.E. colony events (storms, tar fires, bumper catches) yet.
-- Unit movement repositions 1 unit per tap between adjacent owned islands rather than offering a multi-unit slider for large stacks.
-- In-canvas typography uses macroquad's built-in bitmap font with vector badges rather than a custom Nordic display typeface.
-- Online multiplayer (`PlayerKind::Remote`) is unimplemented, though `GameState` and `Action` are pure, deterministic, and v2-serializable.
 
 ---
 
